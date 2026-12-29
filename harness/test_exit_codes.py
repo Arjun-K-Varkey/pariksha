@@ -180,7 +180,7 @@ class HarnessExitCodes(unittest.TestCase):
 
     def test_output_path_is_a_file(self):
         open(self.out, "w").close()
-        self.assert_input_error("can't write to output folder", "--only", "SEC-001")
+        self.assert_input_error("output folder", "--only", "SEC-001")
 
     def test_bad_timeout(self):
         self.assert_input_error("--timeout", "--timeout", "0", "--only", "SEC-001")

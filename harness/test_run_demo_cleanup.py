@@ -173,6 +173,31 @@ class RunDemoCleanupTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 4, err)
         self.assert_all_stopped(proc)
 
+    def test_planted_log_symlinks_are_never_written(self):
+        out = os.path.join(self.tmp, "out")
+        os.makedirs(out)
+        victim = os.path.join(self.tmp, "victim.txt")
+        with open(victim, "w") as f:
+            f.write("ORIGINAL\n")
+        for name in ("agent.log", "core.log", "report.md", "report.md.tmp"):
+            os.symlink(victim, os.path.join(out, name))
+        proc = self.start()
+        _, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 4, err)
+        with open(victim) as f:
+            self.assertEqual(f.read(), "ORIGINAL\n")
+        self.assert_all_stopped(proc)
+
+    def test_symlinked_output_folder_is_refused(self):
+        real = os.path.join(self.tmp, "real-out")
+        os.makedirs(real)
+        os.symlink(real, os.path.join(self.tmp, "out"))
+        proc = self.start()
+        _, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 3, err)
+        self.assertIn("symlink", err)
+        self.assertEqual(self.service_pids(), [], "nothing should start")
+
     def test_setup_error_after_start_stops_the_other_service(self):
         proc = self.start(FAKE_CRASH_PORT=str(self.ports[1]))
         _, err = proc.communicate(timeout=60)

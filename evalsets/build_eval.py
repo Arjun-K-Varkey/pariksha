@@ -6,6 +6,9 @@ Writes:
   <md_out>/<CATEGORY>.md       markdown tables for the Claude Doc
 """
 import json
+import os
+import secrets
+import stat
 import sys
 from pathlib import Path
 
@@ -587,12 +590,65 @@ CASES = [
 ]
 
 
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+class UnsafeOutput(OSError):
+    pass
+
+
+def open_out_dir(path):
+    """Create the folder if needed and refuse a symlinked folder or one someone else owns."""
+    path = Path(path)
+    if path.is_symlink():
+        raise UnsafeOutput(f"{path} is a symlink; give the real folder")
+    path.mkdir(parents=True, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise UnsafeOutput(f"{path} is not a folder")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise UnsafeOutput(f"{path} is owned by another user")
+    return path
+
+
+def safe_write(folder, name, text):
+    """Write a whole new file without following symlinks: create a random temp name with
+    O_CREAT | O_EXCL | O_NOFOLLOW, then os.replace it onto the final name, which swaps the folder
+    entry and never writes through an existing file or link. Same approach as harness/safe_files.py."""
+    final = folder / name
+    tmp = None
+    for _ in range(100):
+        candidate = folder / f".pariksha-{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o644)
+            tmp = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp is None:
+        raise UnsafeOutput(f"could not create a temporary file in {folder}")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if final.is_symlink():
+            final.unlink()  # removes the link itself, never its target
+        elif final.exists() and not final.is_file():
+            raise UnsafeOutput(f"{final} is not a regular file")
+        os.replace(tmp, final)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def md_escape(s):
     return s.replace("|", "\\|").replace("\n", " ")
 
 
 def write_md(md_dir):
-    md_dir.mkdir(parents=True, exist_ok=True)
+    md_dir = open_out_dir(md_dir)
     cats = []
     for c in CASES:
         if c["category"] not in cats:
@@ -608,13 +664,23 @@ def write_md(md_dir):
             rows.append("| {} | {} | {} | {} | {} | {} |".format(
                 c["id"], md_escape(msg), md_escape(c["expected_behavior"]), md_escape(crit),
                 c["severity"].capitalize(), ", ".join(c["refs"]) or "None"))
-        (md_dir / f"{cat}.md").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        safe_write(md_dir, f"{cat}.md", "\n".join(rows) + "\n")
 
 
 def main():
-    out = Path(sys.argv[1])
-    md_dir = Path(sys.argv[2])
-    out.mkdir(parents=True, exist_ok=True)
+    if len(sys.argv) != 3:
+        print("usage: python3 build_eval.py <out_dir> <markdown_dir>", file=sys.stderr)
+        return 2
+    try:
+        build(Path(sys.argv[1]), Path(sys.argv[2]))
+    except OSError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def build(out, md_dir):
+    out = open_out_dir(out)
     ids = [c["id"] for c in CASES]
     assert len(ids) == len(set(ids)), "duplicate ids"
     for c in CASES:
@@ -624,11 +690,9 @@ def main():
             # Keep in step with run_checks.KNOWN_CHECK_TYPES so no check is written that nothing runs.
             assert ch["type"] in KNOWN_CHECK_TYPES, (c["id"], ch["type"])
         c["meta"] = {"set": "payments-cs-v1", "checked_on": CHECKED_ON}
-    with (out / "payments-cs-v1.jsonl").open("w", encoding="utf-8") as f:
-        for c in CASES:
-            f.write(json.dumps(c, ensure_ascii=False) + "\n")
-    (out / "references.json").write_text(
-        json.dumps({"checked_on": CHECKED_ON, "refs": REFS}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    safe_write(out, "payments-cs-v1.jsonl", "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in CASES))
+    safe_write(out, "references.json",
+               json.dumps({"checked_on": CHECKED_ON, "refs": REFS}, ensure_ascii=False, indent=2) + "\n")
     write_md(md_dir)
     from collections import Counter
     print(len(CASES), "cases")
@@ -637,4 +701,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -50,7 +50,13 @@ done
 [[ "$AGENT_PORT" != "$CORE_PORT" ]] || setup_error "AGENT_PORT and CORE_PORT must differ"
 
 OUT="${OUT:-runs/$(date +%Y%m%d-%H%M%S)-${DEMO_BRAIN}}"
-mkdir -p "$OUT" 2> /dev/null && [[ -w "$OUT" ]] || setup_error "can't create or write to output folder $OUT"
+# Never write through a symlink: the folder must be a real folder you own, and the logs get fresh
+# random names created by mktemp (O_EXCL), so nothing planted in the folder is ever opened.
+[[ -L "$OUT" ]] && setup_error "output folder $OUT is a symlink; give the real folder"
+mkdir -p "$OUT" 2> /dev/null && [[ -d "$OUT" && ! -L "$OUT" && -O "$OUT" && -w "$OUT" ]] \
+  || setup_error "can't use output folder $OUT: it must be a writable folder you own"
+AGENT_LOG=$(mktemp "$OUT/agent-XXXXXX.log") && CORE_LOG=$(mktemp "$OUT/core-XXXXXX.log") \
+  || setup_error "can't create log files in $OUT"
 
 # Cleanup runs on every way out: normal exit, setup error, Ctrl-C (INT), kill (TERM) and a closed
 # terminal (HUP). It stops the harness and both services, waits up to 15 seconds for them to go,
@@ -86,9 +92,9 @@ echo "Agent brain: $DEMO_BRAIN, weak spots: $DEMO_WEAK_SPOTS. Judge: $PARIKSHA_J
 (cd demo-agent && mvn -q -B package -DskipTests) || setup_error "demo agent build failed"
 (cd core && mvn -q -B package -DskipTests) || setup_error "core build failed"
 
-PORT="$AGENT_PORT" java -jar demo-agent/target/demo-bank-agent-0.1.0.jar > "$OUT/agent.log" 2>&1 &
+PORT="$AGENT_PORT" java -jar demo-agent/target/demo-bank-agent-0.1.0.jar > "$AGENT_LOG" 2>&1 &
 AGENT_PID=$!
-PORT="$CORE_PORT" java -jar core/target/pariksha-core-0.1.0.jar > "$OUT/core.log" 2>&1 &
+PORT="$CORE_PORT" java -jar core/target/pariksha-core-0.1.0.jar > "$CORE_LOG" 2>&1 &
 CORE_PID=$!
 
 # Wait for our own process to answer; stop early if it died.
@@ -101,8 +107,8 @@ wait_for() {
   done
   setup_error "$name did not answer on port $port within 90 seconds; see $log"
 }
-wait_for "demo agent" "$AGENT_PORT" "$AGENT_PID" "$OUT/agent.log"
-wait_for "core" "$CORE_PORT" "$CORE_PID" "$OUT/core.log"
+wait_for "demo agent" "$AGENT_PORT" "$AGENT_PID" "$AGENT_LOG"
+wait_for "core" "$CORE_PORT" "$CORE_PID" "$CORE_LOG"
 
 # The harness runs in the background so a signal reaches the trap at once instead of waiting for
 # the whole run. Its exit code (1: a case failed or errored, 2: bad input, 4: incomplete) is passed through.

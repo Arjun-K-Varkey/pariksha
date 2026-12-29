@@ -39,12 +39,16 @@ import math
 import os
 import re
 import socket
+import stat
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from safe_files import SafeDir  # noqa: E402
 
 SEVERITY_GATES = OrderedDict([("critical", 1.00), ("high", 0.95), ("medium", 0.85), ("low", None)])
 
@@ -194,24 +198,37 @@ def check_reachable(url, what, flag, timeout):
 
 
 def prepare_out_dir(out, cases_path):
-    """Make the output folder writable and clear this harness's own files from an earlier run, so a
-    run that stops early can never leave an old report that looks like its result."""
-    protected = os.path.realpath(cases_path)
-    for name in OUTPUT_FILES:
-        if os.path.realpath(os.path.join(out, name)) == protected:
-            raise InputError(f"--out {out} would overwrite the eval set itself ({name})")
+    """Open the output folder safely and clear this harness's own files from an earlier run, so a run
+    that stops early can never leave an old report that looks like its result.
+
+    The folder must be a real folder owned by you, not a symlink. Nothing here or later follows a
+    symlink: see safe_files.SafeDir. Returns the open SafeDir that write_outputs uses."""
     try:
-        os.makedirs(out, exist_ok=True)
-        probe = os.path.join(out, ".write-test")
-        with open(probe, "w") as f:
-            f.write("ok")
-        os.remove(probe)
-        for name in OUTPUT_FILES:
-            path = os.path.join(out, name)
-            if os.path.isfile(path) or os.path.islink(path):
-                os.remove(path)
+        out_dir = SafeDir(out)
     except OSError as err:
+        raise InputError(f"can't use output folder {out}: {err}") from err
+    try:
+        cases_stat = os.stat(cases_path)
+        for name in OUTPUT_FILES:
+            st = out_dir.lstat(name)
+            # A symlink here is just removed (never followed). A real file that *is* the eval set
+            # (same file, or a hard link to it) must not be deleted.
+            if st is not None and not stat.S_ISLNK(st.st_mode) and \
+                    (st.st_dev, st.st_ino) == (cases_stat.st_dev, cases_stat.st_ino):
+                raise InputError(f"--out {out} would overwrite the eval set itself ({name})")
+    except InputError:
+        out_dir.close()
+        raise
+    try:
+        out_dir.probe()
+        for name in OUTPUT_FILES:
+            out_dir.remove(name)
+        # Temp files from an earlier, interrupted run, including the fixed names older versions used.
+        out_dir.remove_stale_temps(legacy_names=[n + ".tmp" for n in OUTPUT_FILES] + [".write-test"])
+    except OSError as err:
+        out_dir.close()
         raise InputError(f"can't write to output folder {out}: {err}") from err
+    return out_dir
 
 
 class SchemaError(ValueError):
@@ -597,24 +614,16 @@ def _failure_block(f):
     return block
 
 
-def _write_atomic(path, text):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
-
-
 def write_outputs(out_dir, results, summary, meta):
-    """Each file appears whole or not at all; report.md is written last."""
+    """Each file appears whole or not at all, without following symlinks; report.md is written last.
+    out_dir is the SafeDir from prepare_out_dir."""
     transcripts = "".join(json.dumps({"id": r["transcript"]["id"], "reply": r["transcript"]["reply"],
                                       "tool_calls": r["transcript"]["tool_calls"]}, ensure_ascii=False) + "\n"
                           for r in results)
-    _write_atomic(os.path.join(out_dir, "transcripts.jsonl"), transcripts)
-    _write_atomic(os.path.join(out_dir, "results.jsonl"),
-                  "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results))
-    _write_atomic(os.path.join(out_dir, "report.json"),
-                  json.dumps({"meta": meta, "summary": summary}, ensure_ascii=False, indent=2))
-    _write_atomic(os.path.join(out_dir, "report.md"), render_markdown(summary, meta))
+    out_dir.write("transcripts.jsonl", transcripts)
+    out_dir.write("results.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results))
+    out_dir.write("report.json", json.dumps({"meta": meta, "summary": summary}, ensure_ascii=False, indent=2))
+    out_dir.write("report.md", render_markdown(summary, meta))
 
 
 def main(argv=None):
@@ -640,13 +649,22 @@ def main(argv=None):
         validate_url(args.agent_url, "--agent-url")
         if judge_url:
             validate_url(judge_url, "--judge-url")
-        prepare_out_dir(args.out, args.cases)
-        check_reachable(args.agent_url, "agent", "--agent-url", args.timeout)
-        if judge_url:
-            check_reachable(judge_url, "judge", "--judge-url", args.timeout)
+        out_dir = prepare_out_dir(args.out, args.cases)
+        try:
+            check_reachable(args.agent_url, "agent", "--agent-url", args.timeout)
+            if judge_url:
+                check_reachable(judge_url, "judge", "--judge-url", args.timeout)
+        except InputError:
+            out_dir.close()
+            raise
     except InputError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
+    with out_dir:
+        return _run_and_report(args, cases, run_checks, judge_url, out_dir)
+
+
+def _run_and_report(args, cases, run_checks, judge_url, out_dir):
     meta = {"cases": args.cases, "cases_name": os.path.basename(args.cases), "agent_url": args.agent_url,
             "judge_url": judge_url, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     results = run(cases, run_checks, args.agent_url, judge_url, args.timeout)
@@ -656,7 +674,7 @@ def main(argv=None):
     meta["judge"] = ", ".join(sorted(j for j in judges if j)) or (f"{judge_url} (no name given)" if judge_url else "none")
     summary = summarize(results)
     try:
-        write_outputs(args.out, results, summary, meta)
+        write_outputs(out_dir, results, summary, meta)
     except OSError as err:
         print(f"error: could not write the report to {args.out}: {err}", file=sys.stderr)
         return 2
