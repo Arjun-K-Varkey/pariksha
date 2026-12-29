@@ -78,17 +78,6 @@ class SelectCasesTest(unittest.TestCase):
             self.assertEqual(os.listdir(out), [])
 
 
-class RunDemoScriptTest(unittest.TestCase):
-    def test_script_passes_harness_exit_code_through(self):
-        with open(os.path.join(HERE, "..", "run_demo.sh")) as f:
-            script = f.read()
-        harness_call = script[script.index("python3 harness/run_eval.py"):]
-        harness_call = harness_call[:harness_call.index("\n", harness_call.index("--out"))]
-        self.assertNotIn("|| true", harness_call)
-        self.assertIn("|| status=$?", harness_call)
-        self.assertIn('exit "$status"', script)
-
-
 class FakeServices(BaseHTTPRequestHandler):
     """Agent that calls `refund` on SEC-005 and a judge that passes everything else."""
 

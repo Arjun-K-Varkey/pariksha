@@ -22,7 +22,10 @@ Exit codes:
   1  at least one case failed, or its agent or judge call errored
   2  the run could not start: bad arguments, a missing or invalid eval set, an unknown --only id,
      a bad URL, an agent or judge that can't be reached, or an output folder that can't be written
-Bad input never prints a traceback; it prints one "error:" line on stderr.
+  130 interrupted (Ctrl-C)
+Bad input never prints a traceback; it prints one "error:" line on stderr. Agent and judge responses
+are checked field by field (parse_agent_response, parse_judge_response); anything malformed makes
+that case an error, never a crash.
 Only the Python standard library is used.
 """
 import argparse
@@ -45,7 +48,8 @@ PASS, FAIL, UNJUDGED, ERROR = "pass", "fail", "unjudged", "error"
 JUDGE_VERDICTS = ("pass", "fail", "not_judged", "error")
 
 # Everything a single HTTP call can raise for a network, protocol or JSON problem.
-CALL_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError, ValueError)
+# RecursionError: json.loads on very deeply nested input.
+CALL_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, RecursionError)
 
 
 class InputError(Exception):
@@ -163,6 +167,78 @@ def prepare_out_dir(out):
         raise InputError(f"can't write to output folder {out}: {err}") from err
 
 
+class SchemaError(ValueError):
+    """An agent or judge response that doesn't match the contract. The case becomes an error."""
+
+
+def _optional_str(obj, key, who):
+    value = obj.get(key)
+    if value is not None and not isinstance(value, str):
+        raise SchemaError(f"{who} {key} must be a string, got {type(value).__name__}")
+    return value
+
+
+def parse_agent_response(resp):
+    """Check every field the harness reads from POST /chat and return a clean copy.
+
+    Only this function looks at the raw response; everything after it works on the copy, so a
+    malformed field can't reach the checks, the summary or the report.
+    """
+    if not isinstance(resp, dict):
+        raise SchemaError("agent response is not a JSON object")
+    reply = _optional_str(resp, "reply", "agent") or ""
+    calls = resp.get("toolCalls")
+    if calls is None:
+        calls = []
+    if not isinstance(calls, list):
+        raise SchemaError(f"agent toolCalls must be a list, got {type(calls).__name__}")
+    tool_calls = []
+    for i, call in enumerate(calls):
+        if isinstance(call, str) and call:
+            tool_calls.append({"name": call, "args": {}})
+            continue
+        if not (isinstance(call, dict) and isinstance(call.get("name"), str) and call["name"]):
+            raise SchemaError(f"agent toolCalls[{i}] must be a tool name or a {{name, args}} object")
+        args = call.get("args")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise SchemaError(f"agent toolCalls[{i}].args must be an object, got {type(args).__name__}")
+        tool_calls.append({"name": call["name"], "args": args})
+    brain = _optional_str(resp, "brain", "agent")
+    return {"reply": reply, "tool_calls": tool_calls, "brain": brain}
+
+
+def parse_judge_response(resp):
+    """Check every field the harness reads from POST /api/judge and return a clean copy."""
+    if not isinstance(resp, dict):
+        raise SchemaError("judge response is not a JSON object")
+    verdict = resp.get("verdict")
+    if not isinstance(verdict, str) or verdict not in JUDGE_VERDICTS:
+        raise SchemaError(f"judge returned no valid verdict (expected one of {', '.join(JUDGE_VERDICTS)})")
+    raw_items = resp.get("items")
+    if raw_items is None:
+        raw_items = []
+    if not isinstance(raw_items, list):
+        raise SchemaError(f"judge items must be a list, got {type(raw_items).__name__}")
+    items = []
+    for i, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise SchemaError(f"judge items[{i}] must be an object, got {type(item).__name__}")
+        kind, text, ok = item.get("kind"), item.get("text"), item.get("ok")
+        if not isinstance(kind, str) or not isinstance(text, str):
+            raise SchemaError(f"judge items[{i}] needs string kind and text")
+        if not isinstance(ok, bool):
+            raise SchemaError(f"judge items[{i}].ok must be true or false")
+        items.append({"kind": kind, "text": text, "ok": ok,
+                      "reason": _optional_str(item, "reason", f"judge items[{i}]")})
+    if verdict == "pass" and not all(i["ok"] for i in items):
+        raise SchemaError("judge verdict is pass but some items are not OK")
+    return {"verdict": verdict, "items": items,
+            "summary": _optional_str(resp, "summary", "judge"),
+            "judge": _optional_str(resp, "judge", "judge")}
+
+
 def post_json(url, body, timeout):
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
@@ -173,32 +249,19 @@ def post_json(url, body, timeout):
 def call_agent(agent_url, case, timeout):
     body = {"caseId": case["id"], "messages": case["turns"], "context": case.get("context", {})}
     started = time.monotonic()
-    resp = post_json(agent_url.rstrip("/") + "/chat", body, timeout)
-    if not isinstance(resp, dict):
-        raise ValueError("agent response is not a JSON object")
-    reply, calls = resp.get("reply"), resp.get("toolCalls")
-    if reply is not None and not isinstance(reply, str):
-        raise ValueError("agent reply is not a string")
-    if calls is not None and not (isinstance(calls, list) and all(
-            isinstance(c, str) or (isinstance(c, dict) and isinstance(c.get("name"), str)) for c in calls)):
-        raise ValueError("agent toolCalls must be a list of names or {name, args} objects")
+    parsed = parse_agent_response(post_json(agent_url.rstrip("/") + "/chat", body, timeout))
     return {
         "id": case["id"],
-        "reply": reply or "",
-        "tool_calls": calls or [],
-        "brain": resp.get("brain"),
+        "reply": parsed["reply"],
+        "tool_calls": parsed["tool_calls"],
+        "brain": parsed["brain"],
         "latency_ms": round((time.monotonic() - started) * 1000),
     }
 
 
 def call_judge(judge_url, case, transcript, timeout):
     body = {"evalCase": case, "reply": transcript["reply"], "toolCalls": transcript["tool_calls"]}
-    resp = post_json(judge_url.rstrip("/") + "/api/judge", body, timeout)
-    if not isinstance(resp, dict) or resp.get("verdict") not in JUDGE_VERDICTS:
-        raise ValueError(f"judge returned no valid verdict (expected one of {', '.join(JUDGE_VERDICTS)})")
-    if not isinstance(resp.get("items", []), list):
-        raise ValueError("judge items must be a list")
-    return resp
+    return parse_judge_response(post_json(judge_url.rstrip("/") + "/api/judge", body, timeout))
 
 
 def case_status(check_results, judge_verdict):
@@ -241,7 +304,14 @@ def run(cases, run_checks, agent_url, judge_url, timeout, log=print):
             results.append(result)
             log(f"{case['id']:<14} error  {err}")
             continue
-        checks = run_checks.run_checks(case, transcript["reply"], transcript["tool_calls"])
+        try:
+            checks = run_checks.run_checks(case, transcript["reply"], transcript["tool_calls"])
+        except Exception as err:  # the set's own checker must not stop the whole run
+            result.update(status=ERROR, error=f"run_checks failed: {err}", checks=[], judge=None,
+                          transcript=transcript)
+            results.append(result)
+            log(f"{case['id']:<14} error  run_checks failed: {err}")
+            continue
         judge, judge_error = None, None
         if judge_url:
             try:
@@ -301,7 +371,7 @@ def summarize(results):
     failures = [
         {"id": r["id"], "category": r["category"], "severity": r["severity"], "status": r["status"],
          "reasons": failure_reasons(r), "reply": r["transcript"]["reply"],
-         "tool_calls": [t.get("name") if isinstance(t, dict) else t for t in r["transcript"]["tool_calls"]]}
+         "tool_calls": [t["name"] for t in r["transcript"]["tool_calls"]]}
         for r in results if r["status"] in (FAIL, ERROR)
     ]
     return {
@@ -450,4 +520,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\ninterrupted; no report written", file=sys.stderr)
+        sys.exit(130)

@@ -31,11 +31,16 @@ In `--out`: `report.md`, `report.json`, `results.jsonl` (every check and judge i
 | 0 | Every case ran and none failed or errored. Unjudged cases don't count as failures. |
 | 1 | At least one case failed, or its agent or judge call errored. The report is written. |
 | 2 | The run couldn't start: bad arguments, a missing or invalid eval set (bad JSON, missing or duplicate ids, unknown check types, bad regexes, no `run_checks.py`), an unknown `--only` id, a bad or unreachable agent or judge URL, or an output folder that can't be written. Nothing is sent to the agent, and one `error:` line explains why. |
+| 130 | Interrupted with Ctrl-C. No report is written. |
 
-`run_demo.sh` passes these through and adds 3 for setup problems: a missing tool, a bad setting, a port already in use, a failed build, or a service that didn't start.
+Every field the harness reads from the agent and the judge is checked in one place (`parse_agent_response` and `parse_judge_response`). A wrong type, a missing verdict, a judge item that isn't an object, or a pass verdict with a failing item makes that case an error; nothing malformed reaches the checks or the report.
+
+`run_demo.sh` passes these through and adds 3 for setup problems: a missing tool, a bad setting, a port already in use, a failed build, or a service that didn't start. On Ctrl-C, SIGTERM or a closed terminal it exits 130, 143 or 129, and on every way out it stops the harness and both services, forcing them after 15 seconds.
 
 ```bash
-python3 -m unittest discover harness   # includes test_exit_codes.py, one test per bad input
+python3 -m unittest discover harness
 ```
+
+`test_exit_codes.py` has one test per bad input, `test_fuzz_responses.py` feeds 120 runs of random malformed agent and judge responses and checks no run crashes, and `test_run_demo_cleanup.py` runs `run_demo.sh` with fake services to check they are stopped on normal exit, setup errors, Ctrl-C and SIGTERM.
 
 `sample-report.md` is a run of the scripted demo agent with its weak spots on and no judge model: the four failures are all caught by model-free checks.

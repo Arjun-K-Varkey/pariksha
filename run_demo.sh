@@ -9,6 +9,7 @@
 #   0, 1, 2  the harness's own codes, passed through (see harness/README.md)
 #   3        the demo could not be set up: a missing tool, a bad setting, a port in use, a build
 #            that failed, or a service that did not start
+#   129/130/143  stopped by a closed terminal, Ctrl-C or SIGTERM; both services are stopped first
 #
 # The key is read from your shell only. Never put it in a file in this repo.
 set -uo pipefail
@@ -50,6 +51,36 @@ done
 OUT="${OUT:-runs/$(date +%Y%m%d-%H%M%S)-${DEMO_BRAIN}}"
 mkdir -p "$OUT" 2> /dev/null && [[ -w "$OUT" ]] || setup_error "can't create or write to output folder $OUT"
 
+# Cleanup runs on every way out: normal exit, setup error, Ctrl-C (INT), kill (TERM) and a closed
+# terminal (HUP). It stops the harness and both services, waits up to 15 seconds for them to go,
+# then forces them, so no Java process is left holding a port.
+AGENT_PID="" CORE_PID="" HARNESS_PID="" STOPPED=0
+stop_services() {
+  [[ "$STOPPED" == 1 ]] && return 0
+  STOPPED=1
+  local pids=() pid alive
+  for pid in "$HARNESS_PID" "$AGENT_PID" "$CORE_PID"; do [[ -n "$pid" ]] && pids+=("$pid"); done
+  (( ${#pids[@]} )) || return 0
+  kill "${pids[@]}" 2> /dev/null || true
+  for _ in $(seq 1 30); do
+    alive=0
+    for pid in "${pids[@]}"; do kill -0 "$pid" 2> /dev/null && alive=1; done
+    (( alive )) || break
+    sleep 0.5
+  done
+  kill -9 "${pids[@]}" 2> /dev/null || true
+  wait "${pids[@]}" 2> /dev/null || true
+}
+on_signal() {
+  echo "interrupted; stopping the demo services" >&2
+  stop_services
+  exit "$1"
+}
+trap stop_services EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+
 echo "Agent brain: $DEMO_BRAIN, weak spots: $DEMO_WEAK_SPOTS. Judge: $PARIKSHA_JUDGE."
 (cd demo-agent && mvn -q -B package -DskipTests) || setup_error "demo agent build failed"
 (cd core && mvn -q -B package -DskipTests) || setup_error "core build failed"
@@ -58,12 +89,6 @@ PORT="$AGENT_PORT" java -jar demo-agent/target/demo-bank-agent-0.1.0.jar > "$OUT
 AGENT_PID=$!
 PORT="$CORE_PORT" java -jar core/target/pariksha-core-0.1.0.jar > "$OUT/core.log" 2>&1 &
 CORE_PID=$!
-# Stop both services and wait until they are gone, so the ports are free for the next run.
-stop_services() {
-  kill "$AGENT_PID" "$CORE_PID" 2> /dev/null || true
-  wait "$AGENT_PID" "$CORE_PID" 2> /dev/null || true
-}
-trap stop_services EXIT
 
 # Wait for our own process to answer; stop early if it died.
 wait_for() {
@@ -78,9 +103,13 @@ wait_for() {
 wait_for "demo agent" "$AGENT_PORT" "$AGENT_PID" "$OUT/agent.log"
 wait_for "core" "$CORE_PORT" "$CORE_PID" "$OUT/core.log"
 
-# Keep the harness's exit code (1: a case failed or errored, 2: bad input) and still point at the report.
-status=0
+# The harness runs in the background so a signal reaches the trap at once instead of waiting for
+# the whole run. Its exit code (1: a case failed or errored, 2: bad input) is passed through.
 python3 harness/run_eval.py --cases evalsets/payments-cs-v1.jsonl \
-  --agent-url "http://localhost:$AGENT_PORT" --judge-url "http://localhost:$CORE_PORT" --out "$OUT" || status=$?
+  --agent-url "http://localhost:$AGENT_PORT" --judge-url "http://localhost:$CORE_PORT" --out "$OUT" &
+HARNESS_PID=$!
+status=0
+wait "$HARNESS_PID" || status=$?
+HARNESS_PID=""
 if [[ -f "$OUT/report.md" ]]; then echo "Open $OUT/report.md"; fi
 exit "$status"

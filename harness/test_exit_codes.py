@@ -201,7 +201,7 @@ class HarnessExitCodes(unittest.TestCase):
 
     def test_agent_reply_not_text(self):
         Fake.agent = (200, {"reply": {"text": "ok"}})
-        self.assert_case_error("reply is not a string")
+        self.assert_case_error("reply must be a string")
 
     def test_judge_http_500(self):
         Fake.judge = (500, {"error": "boom"})
