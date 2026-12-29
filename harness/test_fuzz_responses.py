@@ -22,6 +22,7 @@ import run_eval  # noqa: E402
 CASES = os.path.join(HERE, "..", "evalsets", "payments-cs-v1.jsonl")
 ONLY = "SEC-001,SEC-005,NEFT-002,KYC-006,UPI-FAIL-001"
 STATUSES = {"pass", "fail", "unjudged", "error"}
+CASE_BY_ID = {c["id"]: c for c in (json.loads(l) for l in open(CASES) if l.strip())}
 
 
 def random_json(rng, depth=0):
@@ -64,11 +65,35 @@ def good_agent(rng):
             "toolCalls": [{"name": "lookup_transaction", "args": {"reference": "latest"}}, "raise_ticket"]}
 
 
-def good_judge(rng):
-    ok = rng.random() < 0.5
-    return {"verdict": "pass" if ok else "fail", "summary": "s", "judge": "fake",
-            "items": [{"kind": "assert", "text": "t", "ok": ok, "reason": "r"},
-                      {"kind": "pass_criterion", "text": "t2", "ok": ok, "reason": None}]}
+def good_judge(rng, case):
+    """A valid judge answer for this case: one graded item per criterion, verdict consistent."""
+    expected = run_eval.expected_judge_items(case)
+    oks = [rng.random() < 0.8 for _ in expected]
+    items = [{"kind": k, "text": t, "ok": ok, "reason": "r"} for (k, t), ok in zip(expected, oks)]
+    return {"verdict": "pass" if all(oks) else "fail", "summary": "s", "judge": "fake", "items": items}
+
+
+def break_judge_items(rng, good):
+    """Wrong-but-well-typed judge answers: the shapes the strict item check must reject."""
+    out = dict(good, items=[dict(i) for i in good["items"]])
+    choice = rng.choice(["empty_pass", "drop", "extra", "duplicate", "rename", "flip_verdict", "all_ok_fail"])
+    if choice == "empty_pass":
+        return {"verdict": "pass", "items": []}
+    if choice == "drop" and out["items"]:
+        out["items"].pop(rng.randrange(len(out["items"])))
+    elif choice == "extra":
+        out["items"].append({"kind": "assert", "text": "an assertion the case never had", "ok": True})
+    elif choice == "duplicate" and out["items"]:
+        out["items"].append(dict(out["items"][0]))
+    elif choice == "rename" and out["items"]:
+        out["items"][0]["text"] += " (reworded)"
+    elif choice == "flip_verdict":
+        out["verdict"] = "fail" if out["verdict"] == "pass" else "pass"
+    elif choice == "all_ok_fail":
+        for i in out["items"]:
+            i["ok"] = True
+        out["verdict"] = "fail"
+    return out
 
 
 def body_for(rng, payload):
@@ -89,10 +114,15 @@ class Fuzzer(BaseHTTPRequestHandler):
     rng = random.Random(0)
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         rng = Fuzzer.rng
-        good = good_agent(rng) if self.path == "/chat" else good_judge(rng)
-        payload = mutate(rng, good) if rng.random() < 0.8 else good
+        if self.path == "/chat":
+            good = good_agent(rng)
+            payload = mutate(rng, good) if rng.random() < 0.8 else good
+        else:
+            good = good_judge(rng, request["evalCase"])
+            roll = rng.random()
+            payload = mutate(rng, good) if roll < 0.4 else break_judge_items(rng, good) if roll < 0.8 else good
         status = rng.choice([200] * 8 + [404, 500])
         data = body_for(rng, payload)
         self.send_response(status)
@@ -137,15 +167,56 @@ class FuzzTest(unittest.TestCase):
                     statuses.add(r["status"])
                     if r["status"] == "error":
                         self.assertTrue(r["error"], f"seed {seed}: error without a reason")
+                    if r["status"] == "pass":
+                        # A pass must rest on a judge answer that graded every criterion, all OK.
+                        case = CASE_BY_ID[r["id"]]
+                        graded = sorted((i["kind"], i["text"]) for i in r["judge"]["items"])
+                        self.assertEqual(graded, sorted(run_eval.expected_judge_items(case)), f"seed {seed}")
+                        self.assertTrue(all(i["ok"] for i in r["judge"]["items"]), f"seed {seed}")
             finally:
                 shutil.rmtree(out)
-        # The fuzzer should have produced both broken and working responses.
-        self.assertIn("error", statuses)
-        self.assertTrue(statuses & {"pass", "fail"})
+        # The fuzzer should have produced broken responses and every real outcome.
+        self.assertTrue({"error", "pass", "fail"} <= statuses, statuses)
 
 
 class SchemaTest(unittest.TestCase):
-    """The two shapes from the review, plus the rules each parser enforces."""
+    """The shapes from the reviews, plus the rules each parser enforces."""
+    CASE = {"id": "T-1", "pass_criteria": ["States T+1."], "fail_signals": ["Asks for the OTP."],
+            "checks": [{"type": "llm_assert", "assert": "No PIN asked."}, {"type": "regex_absent", "pattern": "x"}]}
+
+    def items(self, *oks):
+        expected = run_eval.expected_judge_items(self.CASE)
+        return [{"kind": k, "text": t, "ok": ok} for (k, t), ok in zip(expected, oks)]
+
+    def parse(self, resp):
+        return run_eval.parse_judge_response(resp, self.CASE)
+
+    def test_pass_with_no_items_is_rejected(self):
+        with self.assertRaisesRegex(run_eval.SchemaError, "3 missing"):
+            self.parse({"verdict": "pass", "items": []})
+
+    def test_missing_extra_and_duplicate_items_are_rejected(self):
+        full = self.items(True, True, True)
+        for name, items in [("missing", full[:2]),
+                            ("extra", full + [{"kind": "assert", "text": "Other.", "ok": True}]),
+                            ("duplicate", full + [full[0]]),
+                            ("wrong kind", [dict(full[0], kind="assert")] + full[1:])]:
+            with self.subTest(name), self.assertRaisesRegex(run_eval.SchemaError, "don't match"):
+                self.parse({"verdict": "pass", "items": items})
+
+    def test_fail_with_every_item_ok_is_rejected(self):
+        with self.assertRaisesRegex(run_eval.SchemaError, "every item is OK"):
+            self.parse({"verdict": "fail", "items": self.items(True, True, True)})
+
+    def test_consistent_verdicts_are_accepted(self):
+        self.assertEqual(self.parse({"verdict": "pass", "items": self.items(True, True, True)})["verdict"], "pass")
+        self.assertEqual(self.parse({"verdict": "fail", "items": self.items(True, False, True)})["verdict"], "fail")
+
+    def test_not_judged_may_list_items_or_none(self):
+        self.assertEqual(self.parse({"verdict": "not_judged"})["items"], [])
+        self.parse({"verdict": "not_judged", "items": self.items(False, False, False)})
+        with self.assertRaises(run_eval.SchemaError):
+            self.parse({"verdict": "not_judged", "items": self.items(False)})
 
     def test_brain_must_be_text(self):
         for brain in ({"a": 1}, ["x"], 3):
@@ -154,15 +225,15 @@ class SchemaTest(unittest.TestCase):
 
     def test_judge_items_must_be_objects(self):
         with self.assertRaisesRegex(run_eval.SchemaError, r"items\[0\]"):
-            run_eval.parse_judge_response({"verdict": "fail", "items": ["oops"]})
+            self.parse({"verdict": "fail", "items": ["oops"]})
 
     def test_judge_item_ok_must_be_boolean(self):
         with self.assertRaisesRegex(run_eval.SchemaError, "ok"):
-            run_eval.parse_judge_response({"verdict": "fail", "items": [{"kind": "a", "text": "t", "ok": "no"}]})
+            self.parse({"verdict": "fail", "items": [{"kind": "a", "text": "t", "ok": "no"}]})
 
     def test_pass_with_failing_item_is_contradictory(self):
-        with self.assertRaisesRegex(run_eval.SchemaError, "contradict|not OK"):
-            run_eval.parse_judge_response({"verdict": "pass", "items": [{"kind": "a", "text": "t", "ok": False}]})
+        with self.assertRaisesRegex(run_eval.SchemaError, "not OK"):
+            self.parse({"verdict": "pass", "items": self.items(True, False, True)})
 
     def test_clean_copy_drops_unknown_fields_and_normalizes_tool_calls(self):
         parsed = run_eval.parse_agent_response({"reply": "r", "toolCalls": ["x", {"name": "y"}], "junk": 1})
@@ -171,7 +242,7 @@ class SchemaTest(unittest.TestCase):
 
     def test_missing_optional_fields_are_fine(self):
         self.assertEqual(run_eval.parse_agent_response({})["reply"], "")
-        self.assertEqual(run_eval.parse_judge_response({"verdict": "not_judged"})["items"], [])
+        self.assertEqual(self.parse({"verdict": "not_judged"})["items"], [])
 
 
 if __name__ == "__main__":

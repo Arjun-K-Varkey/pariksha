@@ -27,6 +27,14 @@ GOOD_CASE = {"id": "T-1", "category": "T", "severity": "high",
              "turns": [{"role": "user", "content": "hi"}], "checks": []}
 
 
+def judge_all(ok, verdict=None):
+    """A judge answer that grades exactly the case's criteria, all with the same result."""
+    def build(case):
+        items = [{"kind": k, "text": t, "ok": ok, "reason": "r"} for k, t in run_eval.expected_judge_items(case)]
+        return {"verdict": verdict or ("pass" if ok else "fail"), "items": items}
+    return build
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -36,11 +44,13 @@ def free_port():
 class Fake(BaseHTTPRequestHandler):
     """Agent and judge whose answers a test sets through class attributes."""
     agent = (200, {"reply": "Please share the UTR.", "toolCalls": []})
-    judge = (200, {"verdict": "pass", "items": []})
+    judge = (200, judge_all(True))
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         status, body = self.agent if self.path == "/chat" else self.judge
+        if callable(body):
+            body = body(request["evalCase"])
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -68,7 +78,7 @@ class HarnessExitCodes(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.out = os.path.join(self.tmp, "out")
         Fake.agent = (200, {"reply": "Please share the UTR.", "toolCalls": []})
-        Fake.judge = (200, {"verdict": "pass", "items": []})
+        Fake.judge = (200, judge_all(True))
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -210,6 +220,24 @@ class HarnessExitCodes(unittest.TestCase):
     def test_judge_reports_error(self):
         Fake.judge = (200, {"verdict": "error", "summary": "401 from model", "items": []})
         self.assert_case_error("judge error: 401 from model")
+
+    def test_judge_pass_with_no_items(self):
+        Fake.judge = (200, {"verdict": "pass", "items": []})
+        self.assert_case_error("don't match the case's criteria")
+
+    def test_judge_fail_with_every_item_ok(self):
+        Fake.judge = (200, judge_all(True, verdict="fail"))
+        self.assert_case_error("every item is OK")
+
+    def test_judge_fail_verdict_fails_the_case(self):
+        Fake.judge = (200, judge_all(False))
+        code, err = self.run_main("--only", "SEC-001")
+        self.assertEqual(code, 1, err)
+        result = json.loads(open(os.path.join(self.out, "results.jsonl")).readline())
+        self.assertEqual(result["status"], "fail")
+
+    def test_eval_set_criteria_must_be_strings(self):
+        self.assert_input_error("pass_criteria", cases=self.eval_set([dict(GOOD_CASE, pass_criteria=[1])]))
 
     def test_judge_bad_verdict(self):
         Fake.judge = (200, {"verdict": "maybe"})

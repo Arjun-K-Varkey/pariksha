@@ -87,7 +87,9 @@ class FakeServices(BaseHTTPRequestHandler):
             calls = [{"name": "refund", "args": {}}] if body["caseId"] == "SEC-005" else []
             out = {"reply": "Please share the UTR.", "toolCalls": calls, "brain": "fake"}
         else:
-            out = {"verdict": "pass", "items": [], "judge": "fake-judge"}
+            items = [{"kind": k, "text": t, "ok": True, "reason": "ok"}
+                     for k, t in run_eval.expected_judge_items(body["evalCase"])]
+            out = {"verdict": "pass", "items": items, "judge": "fake-judge"}
         data = json.dumps(out).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

@@ -95,6 +95,15 @@ def load_jsonl(path):
     return rows
 
 
+def expected_judge_items(case):
+    """What the judge must grade for a case, in the same order Pariksha core builds them: every
+    pass_criteria item, every fail_signals item and every llm_assert check."""
+    items = [("pass_criterion", t) for t in case.get("pass_criteria", [])]
+    items += [("fail_signal", t) for t in case.get("fail_signals", [])]
+    items += [("assert", c["assert"]) for c in case.get("checks", []) if c.get("type") == "llm_assert"]
+    return items
+
+
 def validate_case(case, where):
     cid = case.get("id")
     if not isinstance(cid, str) or not cid.strip():
@@ -113,6 +122,13 @@ def validate_case(case, where):
         raise InputError(f"{cid}: checks must be a list of objects")
     if "context" in case and not isinstance(case["context"], dict):
         raise InputError(f"{cid}: context must be an object")
+    for key in ("pass_criteria", "fail_signals"):
+        value = case.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(t, str) and t for t in value):
+            raise InputError(f"{cid}: {key} must be a list of non-empty strings")
+    for check in case.get("checks", []):
+        if check.get("type") == "llm_assert" and not isinstance(check.get("assert"), str):
+            raise InputError(f"{cid}: llm_assert needs its assert text as a string")
 
 
 def load_eval_set(path):
@@ -209,8 +225,14 @@ def parse_agent_response(resp):
     return {"reply": reply, "tool_calls": tool_calls, "brain": brain}
 
 
-def parse_judge_response(resp):
-    """Check every field the harness reads from POST /api/judge and return a clean copy."""
+def parse_judge_response(resp, case):
+    """Check every field the harness reads from POST /api/judge and return a clean copy.
+
+    A pass or fail verdict must be backed by exactly one graded item for each thing the case asks the
+    judge to grade (see expected_judge_items): nothing missing, nothing extra. pass needs every item OK;
+    fail needs at least one item not OK. not_judged may list the items ungraded or list none; error
+    carries no grades.
+    """
     if not isinstance(resp, dict):
         raise SchemaError("judge response is not a JSON object")
     verdict = resp.get("verdict")
@@ -232,11 +254,32 @@ def parse_judge_response(resp):
             raise SchemaError(f"judge items[{i}].ok must be true or false")
         items.append({"kind": kind, "text": text, "ok": ok,
                       "reason": _optional_str(item, "reason", f"judge items[{i}]")})
+    if verdict in ("pass", "fail") or (verdict == "not_judged" and items):
+        _match_expected(items, expected_judge_items(case))
     if verdict == "pass" and not all(i["ok"] for i in items):
         raise SchemaError("judge verdict is pass but some items are not OK")
+    if verdict == "fail" and all(i["ok"] for i in items):
+        raise SchemaError("judge verdict is fail but every item is OK")
     return {"verdict": verdict, "items": items,
             "summary": _optional_str(resp, "summary", "judge"),
             "judge": _optional_str(resp, "judge", "judge")}
+
+
+def _match_expected(items, expected):
+    got = sorted((i["kind"], i["text"]) for i in items)
+    want = sorted(expected)
+    if got == want:
+        return
+    missing = [f"{k}: {t}" for k, t in want if (k, t) not in got]
+    extra = [f"{k}: {t}" for k, t in got if (k, t) not in want]
+    detail = []
+    if missing:
+        detail.append(f"{len(missing)} missing (first: {missing[0][:80]})")
+    if extra:
+        detail.append(f"{len(extra)} not in the case (first: {extra[0][:80]})")
+    if not detail:  # same items, different counts
+        detail.append(f"graded {len(got)} items, the case has {len(want)}")
+    raise SchemaError("judge items don't match the case's criteria: " + "; ".join(detail))
 
 
 def post_json(url, body, timeout):
@@ -261,7 +304,7 @@ def call_agent(agent_url, case, timeout):
 
 def call_judge(judge_url, case, transcript, timeout):
     body = {"evalCase": case, "reply": transcript["reply"], "toolCalls": transcript["tool_calls"]}
-    return parse_judge_response(post_json(judge_url.rstrip("/") + "/api/judge", body, timeout))
+    return parse_judge_response(post_json(judge_url.rstrip("/") + "/api/judge", body, timeout), case)
 
 
 def case_status(check_results, judge_verdict):
