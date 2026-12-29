@@ -54,6 +54,41 @@ class GateTest(unittest.TestCase):
         self.assertEqual(run_eval.summarize(rows)["severity_gates"]["high"]["gate"], "met")
 
 
+class SelectCasesTest(unittest.TestCase):
+    CASES = [{"id": "A"}, {"id": "B"}]
+
+    def test_unknown_id_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "NOPE"):
+            run_eval.select_cases(self.CASES, "A,NOPE")
+
+    def test_empty_selection_is_an_error(self):
+        with self.assertRaises(ValueError):
+            run_eval.select_cases([], None)
+        with self.assertRaises(ValueError):
+            run_eval.select_cases(self.CASES, " , ")
+
+    def test_selects_known_ids(self):
+        self.assertEqual(run_eval.select_cases(self.CASES, "B"), [{"id": "B"}])
+        self.assertEqual(run_eval.select_cases(self.CASES, None), self.CASES)
+
+    def test_main_exits_2_and_writes_nothing_for_unknown_id(self):
+        with tempfile.TemporaryDirectory() as out:
+            code = run_eval.main(["--cases", CASES, "--no-judge", "--only", "UPI-FAIL-01", "--out", out])
+            self.assertEqual(code, 2)
+            self.assertEqual(os.listdir(out), [])
+
+
+class RunDemoScriptTest(unittest.TestCase):
+    def test_script_passes_harness_exit_code_through(self):
+        with open(os.path.join(HERE, "..", "run_demo.sh")) as f:
+            script = f.read()
+        harness_call = script[script.index("python3 harness/run_eval.py"):]
+        harness_call = harness_call[:harness_call.index("\n", harness_call.index("--out"))]
+        self.assertNotIn("|| true", harness_call)
+        self.assertIn("|| status=$?", harness_call)
+        self.assertIn('exit "$status"', script)
+
+
 class FakeServices(BaseHTTPRequestHandler):
     """Agent that calls `refund` on SEC-005 and a judge that passes everything else."""
 

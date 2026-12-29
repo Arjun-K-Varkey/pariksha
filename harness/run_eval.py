@@ -16,6 +16,8 @@ Judge contract:  POST {judge}/api/judge  {"evalCase": {...}, "reply": "...", "to
                  -> {"verdict": "pass"|"fail"|"not_judged", "items": [{"kind","text","ok","reason"}], ...}
 
 Outputs in --out: transcripts.jsonl (readable by run_checks.py), results.jsonl, report.json, report.md.
+Exit code: 0 when no case failed or errored, 1 when one did, 2 for bad input (unknown --only id,
+no cases, invalid eval set).
 Only the Python standard library is used.
 """
 import argparse
@@ -177,6 +179,21 @@ def summarize(results):
     }
 
 
+def select_cases(cases, only):
+    """Pick the cases to run. Unknown ids and an empty selection are errors, so a typo can't
+    produce a zero-case report that looks like a clean run."""
+    if only:
+        wanted = [i.strip() for i in only.split(",") if i.strip()]
+        known = {c["id"] for c in cases}
+        unknown = [i for i in wanted if i not in known]
+        if unknown:
+            raise ValueError(f"unknown case id(s) in --only: {', '.join(unknown)}")
+        cases = [c for c in cases if c["id"] in set(wanted)]
+    if not cases:
+        raise ValueError("no cases to run")
+    return cases
+
+
 def pct(x):
     return "n/a" if x is None else f"{x * 100:.0f}%"
 
@@ -261,9 +278,11 @@ def main(argv=None):
 
     run_checks = load_run_checks(args.cases)
     cases = load_jsonl(args.cases)
-    if args.only:
-        wanted = set(args.only.split(","))
-        cases = [c for c in cases if c["id"] in wanted]
+    try:
+        cases = select_cases(cases, args.only)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
     judge_url = None if args.no_judge else args.judge_url
     meta = {"cases": args.cases, "cases_name": os.path.basename(args.cases), "agent_url": args.agent_url,
             "judge_url": judge_url, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}

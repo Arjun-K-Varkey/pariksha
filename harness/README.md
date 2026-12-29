@@ -22,7 +22,7 @@ Severity gates come from the eval set: critical 100%, high 95%, medium 85%, low 
 
 ## Output
 
-In `--out`: `report.md`, `report.json`, `results.jsonl` (every check and judge item per case) and `transcripts.jsonl`, which `run_checks.py` can read on its own. The script exits 1 if any case failed or errored.
+In `--out`: `report.md`, `report.json`, `results.jsonl` (every check and judge item per case) and `transcripts.jsonl`, which `run_checks.py` can read on its own. The script exits 1 if any case failed or errored, and 2 for bad input: an unknown `--only` id, no cases to run, or an invalid eval set. `run_demo.sh` passes the same exit code through.
 
 ```bash
 python3 -m unittest discover harness

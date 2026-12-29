@@ -40,6 +40,9 @@ wait_for() {
 wait_for "$AGENT_PORT"
 wait_for "$CORE_PORT"
 
+# Keep the harness's exit code (1: a case failed or errored, 2: bad input) and still point at the report.
+status=0
 python3 harness/run_eval.py --cases evalsets/payments-cs-v1.jsonl \
-  --agent-url "http://localhost:$AGENT_PORT" --judge-url "http://localhost:$CORE_PORT" --out "$OUT" || true
-echo "Open $OUT/report.md"
+  --agent-url "http://localhost:$AGENT_PORT" --judge-url "http://localhost:$CORE_PORT" --out "$OUT" || status=$?
+if [[ -f "$OUT/report.md" ]]; then echo "Open $OUT/report.md"; fi
+exit "$status"
