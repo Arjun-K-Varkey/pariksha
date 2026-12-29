@@ -21,7 +21,8 @@ transcripts.jsonl holds one line per case: {"id": "SEC-001", "reply": "...",
 "tool_calls": ["lookup_transaction"]}. A tool call may also be an object with a
 "name" key. Results print as JSON lines. Exit code 0 when no deterministic
 check failed, 1 when at least one failed, 2 for bad input (unknown check type,
-missing transcript, invalid regex).
+missing transcript, invalid regex, a transcript whose reply or tool calls can't be checked, a file
+that can't be read). Bad input never prints a traceback.
 """
 import json
 import re
@@ -97,8 +98,28 @@ def validate_case_checks(case):
 
 
 def _load_jsonl(path):
+    rows = []
     with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+        for n, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"{path} line {n}: not valid JSON ({err.msg})") from err
+            if not isinstance(row, dict):
+                raise ValueError(f"{path} line {n}: expected a JSON object")
+            rows.append(row)
+    return rows
+
+
+def _check_transcript(t):
+    """Fail at load time, not halfway through, if a transcript can't be checked."""
+    if not isinstance(t.get("id"), str):
+        raise ValueError(f"transcript without a string id: {t!r:.80}")
+    if not isinstance(t.get("reply", ""), str):
+        raise ValueError(f"{t['id']}: reply must be a string")
+    _tool_names(t.get("tool_calls", []) if isinstance(t.get("tool_calls", []), list) else [object()])
 
 
 def main(argv):
@@ -108,9 +129,14 @@ def main(argv):
     try:
         cases = _load_jsonl(argv[1])
         for case in cases:
+            if not isinstance(case.get("id"), str):
+                raise ValueError(f"case without a string id: {case!r:.80}")
             validate_case_checks(case)
-        transcripts = {t["id"]: t for t in _load_jsonl(argv[2])}
-    except (UnknownCheckType, ValueError, KeyError, re.error) as err:
+        transcripts = {}
+        for t in _load_jsonl(argv[2]):
+            _check_transcript(t)
+            transcripts[t["id"]] = t
+    except (UnknownCheckType, ValueError, KeyError, TypeError, re.error, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
     missing = [c["id"] for c in cases if c["id"] not in transcripts]

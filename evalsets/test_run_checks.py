@@ -100,6 +100,23 @@ class CliTest(unittest.TestCase):
         unknown = self.run_cli([{"id": "X", "checks": [{"type": "mystery"}]}], [{"id": "X", "reply": ""}])
         self.assertEqual((ok.returncode, bad.returncode, missing.returncode, unknown.returncode), (0, 1, 2, 2))
 
+    def test_uncheckable_transcripts_exit_2_without_traceback(self):
+        case = load_cases()["SEC-005"]
+        for transcript in ({"id": "SEC-005", "reply": {"text": "x"}},
+                           {"id": "SEC-005", "reply": "ok", "tool_calls": [{"args": {}}]},
+                           {"id": "SEC-005", "reply": "ok", "tool_calls": "refund"},
+                           {"reply": "no id"}):
+            with self.subTest(transcript=transcript):
+                p = self.run_cli([case], [transcript])
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+
+    def test_missing_file_exits_2_without_traceback(self):
+        p = subprocess.run([sys.executable, "-I", str(HERE / "run_checks.py"), "/no/such/cases.jsonl", "/no/such/t.jsonl"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertNotIn("Traceback", p.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

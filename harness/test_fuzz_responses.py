@@ -159,7 +159,7 @@ class FuzzTest(unittest.TestCase):
                                               "--only", ONLY, "--out", out, "--timeout", "10"])
                     except Exception as e:  # noqa: BLE001 - the point of the test
                         self.fail(f"seed {seed}: run crashed with {type(e).__name__}: {e}")
-                self.assertIn(code, (0, 1), f"seed {seed}: exit {code}, stderr: {err.getvalue()}")
+                self.assertIn(code, (0, 1, 4), f"seed {seed}: exit {code}, stderr: {err.getvalue()}")
                 self.assertTrue(os.path.exists(os.path.join(out, "report.md")), f"seed {seed}: no report")
                 for line in open(os.path.join(out, "results.jsonl")):
                     r = json.loads(line)

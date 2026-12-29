@@ -139,7 +139,7 @@ class RunDemoCleanupTest(unittest.TestCase):
     def test_normal_exit_stops_services(self):
         proc = self.start()
         out, err = proc.communicate(timeout=60)
-        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(proc.returncode, 4, err)  # the fake judge is a stub: no failures, but incomplete
         self.assertIn("report.md", out)
         self.assert_all_stopped(proc)
 
@@ -170,7 +170,7 @@ class RunDemoCleanupTest(unittest.TestCase):
     def test_service_that_ignores_sigterm_is_forced(self):
         proc = self.start(FAKE_IGNORE_TERM="1")
         _, err = proc.communicate(timeout=60)
-        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(proc.returncode, 4, err)
         self.assert_all_stopped(proc)
 
     def test_setup_error_after_start_stops_the_other_service(self):

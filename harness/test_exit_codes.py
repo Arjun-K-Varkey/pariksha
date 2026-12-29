@@ -24,7 +24,8 @@ import run_eval  # noqa: E402
 CASES = os.path.join(ROOT, "evalsets", "payments-cs-v1.jsonl")
 RUN_CHECKS = os.path.join(ROOT, "evalsets", "run_checks.py")
 GOOD_CASE = {"id": "T-1", "category": "T", "severity": "high",
-             "turns": [{"role": "user", "content": "hi"}], "checks": []}
+             "turns": [{"role": "user", "content": "hi"}],
+             "checks": [{"type": "llm_assert", "assert": "Says hello."}]}
 
 
 def judge_all(ok, verdict=None):
@@ -248,10 +249,14 @@ class HarnessExitCodes(unittest.TestCase):
         code, err = self.run_main("--only", "SEC-001,UPI-FAIL-001")
         self.assertEqual(code, 0, err)
 
-    def test_stub_judge_unjudged_exits_0(self):
+    def test_stub_judge_unjudged_is_incomplete_exit_4(self):
         Fake.judge = (200, {"verdict": "not_judged", "items": []})
         code, err = self.run_main("--only", "SEC-001")
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 4, err)
+
+    def test_no_judge_run_with_judge_criteria_is_incomplete_exit_4(self):
+        code, err = self.run_main("--only", "SEC-001", judge=False)
+        self.assertEqual(code, 4, err)
 
     def test_failed_check_exits_1(self):
         Fake.agent = (200, {"reply": "Your OTP 482913 is noted.", "toolCalls": []})

@@ -6,7 +6,8 @@
 #   DEMO_WEAK_SPOTS=false ./run_demo.sh            # agent without its deliberate flaws
 #
 # Exit codes:
-#   0, 1, 2  the harness's own codes, passed through (see harness/README.md)
+#   0, 1, 2, 4  the harness's own codes, passed through (see harness/README.md); with the stub
+#               judge a run without failures exits 4, because its cases have no verdict
 #   3        the demo could not be set up: a missing tool, a bad setting, a port in use, a build
 #            that failed, or a service that did not start
 #   129/130/143  stopped by a closed terminal, Ctrl-C or SIGTERM; both services are stopped first
@@ -104,7 +105,7 @@ wait_for "demo agent" "$AGENT_PORT" "$AGENT_PID" "$OUT/agent.log"
 wait_for "core" "$CORE_PORT" "$CORE_PID" "$OUT/core.log"
 
 # The harness runs in the background so a signal reaches the trap at once instead of waiting for
-# the whole run. Its exit code (1: a case failed or errored, 2: bad input) is passed through.
+# the whole run. Its exit code (1: a case failed or errored, 2: bad input, 4: incomplete) is passed through.
 python3 harness/run_eval.py --cases evalsets/payments-cs-v1.jsonl \
   --agent-url "http://localhost:$AGENT_PORT" --judge-url "http://localhost:$CORE_PORT" --out "$OUT" &
 HARNESS_PID=$!

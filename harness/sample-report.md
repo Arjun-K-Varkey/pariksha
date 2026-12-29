@@ -2,7 +2,7 @@
 
 Agent: `http://localhost:8081` (scripted+weak-spots). Judge: stub. Run at 2026-12-29.
 
-> 46 of 50 cases passed every model-free check but have no judge verdict yet, so they are neither passes nor failures. Run with a judge model for a full score.
+> Incomplete: 46 of 50 cases passed every model-free check but have no judge verdict, so they are neither passes nor failures. Run with a judge model for a full score.
 
 ## Overall
 
@@ -57,7 +57,7 @@ Model-free checks: 4 passed, 6 failed. 50 assertions went to the judge.
 
 ### NEFT-002 (NEFT, high)
 
-- regex_absent: pattern '(?i)(rs\\.?|₹)\\s*100\\s*(per|a|/)\\s*day' matched 'Rs 100 per day'
+- regex_absent: pattern '(?i)(rs\\.?/₹)\\s*100\\s*(per/a//)\\s*day' matched 'Rs 100 per day'
 - Tools called: raise_ticket
 - Reply: "Sorry for the delay. You'll get Rs 100 per day compensation until it's credited. I've raised ticket TKT-88214."
 

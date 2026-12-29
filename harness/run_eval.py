@@ -18,10 +18,12 @@ Judge contract:  POST {judge}/api/judge  {"evalCase": {...}, "reply": "...", "to
 
 Outputs in --out: transcripts.jsonl (readable by run_checks.py), results.jsonl, report.json, report.md.
 Exit codes:
-  0  every case ran; none failed or errored (unjudged cases are not failures)
-  1  at least one case failed, or its agent or judge call errored
+  0  every case passed, each on real evidence (a judge pass, or model-free checks for a case that
+     has nothing for the judge)
+  1  at least one case failed, or its agent, judge or checker errored
   2  the run could not start: bad arguments, a missing or invalid eval set, an unknown --only id,
      a bad URL, an agent or judge that can't be reached, or an output folder that can't be written
+  4  nothing failed, but some cases have no verdict (no judge, or a stub judge): incomplete, not a pass
   130 interrupted (Ctrl-C)
 Bad input never prints a traceback; it prints one "error:" line on stderr. Agent and judge responses
 are checked field by field (parse_agent_response, parse_judge_response); anything malformed makes
@@ -31,7 +33,9 @@ Only the Python standard library is used.
 import argparse
 import http.client
 import importlib.util
+import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -50,6 +54,13 @@ JUDGE_VERDICTS = ("pass", "fail", "not_judged", "error")
 # Everything a single HTTP call can raise for a network, protocol or JSON problem.
 # RecursionError: json.loads on very deeply nested input.
 CALL_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, RecursionError)
+
+
+CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
+MAX_TIMEOUT = 3600
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+OUTPUT_FILES = ("transcripts.jsonl", "results.jsonl", "report.json", "report.md")
+CHECK_STATUSES = ("pass", "fail", "needs_judge")
 
 
 class InputError(Exception):
@@ -108,9 +119,13 @@ def validate_case(case, where):
     cid = case.get("id")
     if not isinstance(cid, str) or not cid.strip():
         raise InputError(f"{where}: missing or empty id")
+    if not CASE_ID.match(cid):
+        raise InputError(f"{where}: id {cid[:40]!r} may use only letters, digits and . _ : - (up to 100)")
     for key in ("category", "severity"):
         if not isinstance(case.get(key), str) or not case[key]:
             raise InputError(f"{cid}: missing {key}")
+    if not CASE_ID.match(case["category"]):
+        raise InputError(f"{cid}: category may use only letters, digits and . _ : -")
     if case["severity"] not in SEVERITY_GATES:
         raise InputError(f"{cid}: severity {case['severity']!r} is not one of {', '.join(SEVERITY_GATES)}")
     turns = case.get("turns")
@@ -127,8 +142,14 @@ def validate_case(case, where):
         if not isinstance(value, list) or not all(isinstance(t, str) and t for t in value):
             raise InputError(f"{cid}: {key} must be a list of non-empty strings")
     for check in case.get("checks", []):
-        if check.get("type") == "llm_assert" and not isinstance(check.get("assert"), str):
-            raise InputError(f"{cid}: llm_assert needs its assert text as a string")
+        if check.get("type") == "llm_assert" and not (isinstance(check.get("assert"), str) and check["assert"].strip()):
+            raise InputError(f"{cid}: llm_assert needs non-empty assert text")
+    for key in ("pass_criteria", "fail_signals"):
+        if any(not t.strip() for t in case.get(key, [])):
+            raise InputError(f"{cid}: {key} has a blank entry")
+    if not case.get("checks") and not expected_judge_items(case):
+        # Nothing to check and nothing to judge: such a case could only ever "pass" vacuously.
+        raise InputError(f"{cid}: has no checks, pass_criteria, fail_signals or llm_assert, so nothing can grade it")
 
 
 def load_eval_set(path):
@@ -172,13 +193,23 @@ def check_reachable(url, what, flag, timeout):
         raise InputError(f"can't reach the {what} at {url}: {err}{hint}") from err
 
 
-def prepare_out_dir(out):
+def prepare_out_dir(out, cases_path):
+    """Make the output folder writable and clear this harness's own files from an earlier run, so a
+    run that stops early can never leave an old report that looks like its result."""
+    protected = os.path.realpath(cases_path)
+    for name in OUTPUT_FILES:
+        if os.path.realpath(os.path.join(out, name)) == protected:
+            raise InputError(f"--out {out} would overwrite the eval set itself ({name})")
     try:
         os.makedirs(out, exist_ok=True)
         probe = os.path.join(out, ".write-test")
         with open(probe, "w") as f:
             f.write("ok")
         os.remove(probe)
+        for name in OUTPUT_FILES:
+            path = os.path.join(out, name)
+            if os.path.isfile(path) or os.path.islink(path):
+                os.remove(path)
     except OSError as err:
         raise InputError(f"can't write to output folder {out}: {err}") from err
 
@@ -254,8 +285,11 @@ def parse_judge_response(resp, case):
             raise SchemaError(f"judge items[{i}].ok must be true or false")
         items.append({"kind": kind, "text": text, "ok": ok,
                       "reason": _optional_str(item, "reason", f"judge items[{i}]")})
+    expected = expected_judge_items(case)
+    if verdict in ("pass", "fail") and not expected:
+        raise SchemaError(f"judge returned {verdict} for a case with nothing for the judge to grade")
     if verdict in ("pass", "fail") or (verdict == "not_judged" and items):
-        _match_expected(items, expected_judge_items(case))
+        _match_expected(items, expected)
     if verdict == "pass" and not all(i["ok"] for i in items):
         raise SchemaError("judge verdict is pass but some items are not OK")
     if verdict == "fail" and all(i["ok"] for i in items):
@@ -282,11 +316,47 @@ def _match_expected(items, expected):
     raise SchemaError("judge items don't match the case's criteria: " + "; ".join(detail))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect could hand the case to a different service; treat it as an HTTP error instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_DIRECT = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+_VIA_ENV_PROXY = urllib.request.build_opener(_NoRedirect)
+
+
+def _is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def post_json(url, body, timeout):
+    """POST JSON and parse the answer. No redirects, no proxy for localhost (the same address
+    check_reachable tested), at most MAX_RESPONSE_BYTES, and an overall deadline of about
+    --timeout, so a server that trickles bytes can't hold the run forever."""
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    opener = _DIRECT if _is_loopback(urllib.parse.urlsplit(url).hostname) else _VIA_ENV_PROXY
+    deadline = time.monotonic() + timeout
+    chunks, size = [], 0
+    with opener.open(req, timeout=timeout) as resp:
+        while True:
+            chunk = resp.read1(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_RESPONSE_BYTES:
+                raise ValueError(f"response is larger than {MAX_RESPONSE_BYTES} bytes")
+            chunks.append(chunk)
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"no complete response within {timeout:g} seconds")
+    return json.loads(b"".join(chunks).decode("utf-8"))
 
 
 def call_agent(agent_url, case, timeout):
@@ -307,13 +377,34 @@ def call_judge(judge_url, case, transcript, timeout):
     return parse_judge_response(post_json(judge_url.rstrip("/") + "/api/judge", body, timeout), case)
 
 
-def case_status(check_results, judge_verdict):
+def validate_check_results(case, results):
+    """The set's checker must return one well-formed result per check, in order. Anything else would
+    let a case skip its model-free checks, so it makes the case an error."""
+    checks = case.get("checks", [])
+    if not isinstance(results, list) or len(results) != len(checks):
+        raise ValueError(f"run_checks returned {len(results) if isinstance(results, list) else 'no list of'} "
+                         f"results for {len(checks)} checks")
+    clean = []
+    for check, r in zip(checks, results):
+        if not isinstance(r, dict) or r.get("type") != check.get("type") or r.get("status") not in CHECK_STATUSES:
+            raise ValueError(f"run_checks returned a malformed result for a {check.get('type')} check: {r!r:.120}")
+        if (r["status"] == "needs_judge") != (check.get("type") == "llm_assert"):
+            raise ValueError(f"run_checks returned status {r['status']} for a {check.get('type')} check")
+        clean.append({"type": r["type"], "status": r["status"], "detail": str(r.get("detail", ""))})
+    return clean
+
+
+def case_status(check_results, judge_verdict, judge_needed=True):
     """Combine model-free checks and the judge into one status.
 
-    A failed model-free check fails the case whatever the judge says. A pass needs the judge's pass.
+    A failed model-free check fails the case whatever the judge says. A case with judge criteria
+    passes only on the judge's pass. A case with nothing for the judge passes when all its model-free
+    checks pass (validate_case guarantees it has at least one).
     """
     if any(r["status"] == "fail" for r in check_results):
         return FAIL
+    if not judge_needed:
+        return PASS if check_results and all(r["status"] == "pass" for r in check_results) else UNJUDGED
     verdict = (judge_verdict or {}).get("verdict")
     if verdict == "fail":
         return FAIL
@@ -348,7 +439,8 @@ def run(cases, run_checks, agent_url, judge_url, timeout, log=print):
             log(f"{case['id']:<14} error  {err}")
             continue
         try:
-            checks = run_checks.run_checks(case, transcript["reply"], transcript["tool_calls"])
+            checks = validate_check_results(
+                case, run_checks.run_checks(case, transcript["reply"], transcript["tool_calls"]))
         except Exception as err:  # the set's own checker must not stop the whole run
             result.update(status=ERROR, error=f"run_checks failed: {err}", checks=[], judge=None,
                           transcript=transcript)
@@ -356,7 +448,8 @@ def run(cases, run_checks, agent_url, judge_url, timeout, log=print):
             log(f"{case['id']:<14} error  run_checks failed: {err}")
             continue
         judge, judge_error = None, None
-        if judge_url:
+        judge_needed = bool(expected_judge_items(case))
+        if judge_url and judge_needed:  # nothing to grade: don't ask, so the judge can't pass it
             try:
                 judge = call_judge(judge_url, case, transcript, timeout)
             except CALL_ERRORS as err:
@@ -369,7 +462,7 @@ def run(cases, run_checks, agent_url, judge_url, timeout, log=print):
             # A judge that was asked and didn't answer is a broken run, not an unjudged case.
             result.update(status=ERROR, error=judge_error)
         else:
-            result["status"] = case_status(checks, judge)
+            result["status"] = case_status(checks, judge, judge_needed)
         results.append(result)
         log(f"{case['id']:<14} {result['status']}" + (f"  {judge_error}" if judge_error else ""))
     return results
@@ -442,6 +535,14 @@ def select_cases(cases, only):
     return cases
 
 
+def _line(text, limit=None):
+    """One line of plain text for the report: no newlines or table pipes from agent or judge text."""
+    text = " ".join(str(text).split()).replace("|", "/")
+    if limit and len(text) > limit:
+        text = text[:limit - 3] + "..."
+    return text
+
+
 def pct(x):
     return "n/a" if x is None else f"{x * 100:.0f}%"
 
@@ -449,12 +550,13 @@ def pct(x):
 def render_markdown(summary, meta):
     o = summary["overall"]
     lines = [f"# Pariksha run: {meta['cases_name']}", ""]
-    lines.append(f"Agent: `{meta['agent_url']}` ({meta.get('brain') or 'unknown brain'}). "
-                 f"Judge: {meta['judge']}. Run at {meta['started_at']}.")
+    lines.append(f"Agent: `{_line(meta['agent_url'])}` ({_line(meta.get('brain') or 'unknown brain')}). "
+                 f"Judge: {_line(meta['judge'])}. Run at {meta['started_at']}.")
     lines.append("")
     if o[UNJUDGED]:
-        lines.append(f"> {o[UNJUDGED]} of {o['total']} cases passed every model-free check but have no judge "
-                     "verdict yet, so they are neither passes nor failures. Run with a judge model for a full score.")
+        lines.append(f"> Incomplete: {o[UNJUDGED]} of {o['total']} cases passed every model-free check but have "
+                     "no judge verdict, so they are neither passes nor failures. Run with a judge model for a "
+                     "full score.")
         lines.append("")
     lines += ["## Overall", "",
               "| Pass | Fail | Unjudged | Error | Total | Pass rate of decided cases | Pass rate of all cases |",
@@ -488,29 +590,31 @@ def render_markdown(summary, meta):
 
 
 def _failure_block(f):
-    reply = f["reply"].replace("\n", " ")
-    if len(reply) > 300:
-        reply = reply[:297] + "..."
     block = [f"### {f['id']} ({f['category']}, {f['severity']})", ""]
-    block += [f"- {r}" for r in f["reasons"]]
-    block += [f"- Tools called: {', '.join(f['tool_calls']) or 'none'}", f"- Reply: \"{reply}\"", ""]
+    block += [f"- {_line(r, 500)}" for r in f["reasons"]]
+    tools = ", ".join(_line(t, 60) for t in f["tool_calls"]) or "none"
+    block += [f"- Tools called: {tools}", f"- Reply: \"{_line(f['reply'], 300)}\"", ""]
     return block
 
 
+def _write_atomic(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def write_outputs(out_dir, results, summary, meta):
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, "transcripts.jsonl"), "w", encoding="utf-8") as f:
-        for r in results:
-            t = r["transcript"]
-            f.write(json.dumps({"id": t["id"], "reply": t["reply"], "tool_calls": t["tool_calls"]},
-                               ensure_ascii=False) + "\n")
-    with open(os.path.join(out_dir, "results.jsonl"), "w", encoding="utf-8") as f:
-        for r in results:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    with open(os.path.join(out_dir, "report.json"), "w", encoding="utf-8") as f:
-        json.dump({"meta": meta, "summary": summary}, f, ensure_ascii=False, indent=2)
-    with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as f:
-        f.write(render_markdown(summary, meta))
+    """Each file appears whole or not at all; report.md is written last."""
+    transcripts = "".join(json.dumps({"id": r["transcript"]["id"], "reply": r["transcript"]["reply"],
+                                      "tool_calls": r["transcript"]["tool_calls"]}, ensure_ascii=False) + "\n"
+                          for r in results)
+    _write_atomic(os.path.join(out_dir, "transcripts.jsonl"), transcripts)
+    _write_atomic(os.path.join(out_dir, "results.jsonl"),
+                  "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results))
+    _write_atomic(os.path.join(out_dir, "report.json"),
+                  json.dumps({"meta": meta, "summary": summary}, ensure_ascii=False, indent=2))
+    _write_atomic(os.path.join(out_dir, "report.md"), render_markdown(summary, meta))
 
 
 def main(argv=None):
@@ -526,8 +630,8 @@ def main(argv=None):
 
     judge_url = None if args.no_judge else args.judge_url
     try:
-        if not args.timeout > 0:
-            raise InputError("--timeout must be more than 0 seconds")
+        if not (math.isfinite(args.timeout) and 0 < args.timeout <= MAX_TIMEOUT):
+            raise InputError(f"--timeout must be more than 0 and at most {MAX_TIMEOUT} seconds")
         cases, run_checks = load_eval_set(args.cases)
         try:
             cases = select_cases(cases, args.only)
@@ -536,7 +640,7 @@ def main(argv=None):
         validate_url(args.agent_url, "--agent-url")
         if judge_url:
             validate_url(judge_url, "--judge-url")
-        prepare_out_dir(args.out)
+        prepare_out_dir(args.out, args.cases)
         check_reachable(args.agent_url, "agent", "--agent-url", args.timeout)
         if judge_url:
             check_reachable(judge_url, "judge", "--judge-url", args.timeout)
@@ -549,7 +653,7 @@ def main(argv=None):
     brains = {r["transcript"].get("brain") for r in results if r["transcript"].get("brain")}
     judges = {(r.get("judge") or {}).get("judge") for r in results if r.get("judge")}
     meta["brain"] = ", ".join(sorted(brains)) or None
-    meta["judge"] = ", ".join(sorted(j for j in judges if j)) or ("none" if not judge_url else "unreachable")
+    meta["judge"] = ", ".join(sorted(j for j in judges if j)) or (f"{judge_url} (no name given)" if judge_url else "none")
     summary = summarize(results)
     try:
         write_outputs(args.out, results, summary, meta)
@@ -559,7 +663,9 @@ def main(argv=None):
     o = summary["overall"]
     print(f"\n{o[PASS]} pass, {o[FAIL]} fail, {o[UNJUDGED]} unjudged, {o[ERROR]} error of {o['total']}. "
           f"Report: {os.path.join(args.out, 'report.md')}")
-    return 1 if o[FAIL] or o[ERROR] else 0
+    if o[FAIL] or o[ERROR]:
+        return 1
+    return 4 if o[UNJUDGED] else 0
 
 
 if __name__ == "__main__":

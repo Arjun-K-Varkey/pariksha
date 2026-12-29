@@ -18,6 +18,6 @@ Needs Java 21, Maven and Python 3.
 ANTHROPIC_API_KEY=... ./run_demo.sh        # Claude-backed agent and LLM judge
 ```
 
-The report lands in `runs/<timestamp>/report.md`. The script exits 0 when no case failed, 1 when one did, 2 for bad harness input and 3 for setup problems (see `harness/README.md`). Keep model keys in your shell; nothing in this repo reads a key from a file.
+The report lands in `runs/<timestamp>/report.md`. The script exits 0 when every case passed, 1 when one failed or errored, 2 for bad harness input, 3 for setup problems and 4 when nothing failed but some cases have no judge verdict, which is what a run without a model key gives (see `harness/README.md`). Keep model keys in your shell; nothing in this repo reads a key from a file.
 
 To test your own agent, give it a `POST /chat` endpoint that takes `{"caseId", "messages", "context"}` and returns `{"reply", "toolCalls"}`, then point `harness/run_eval.py --agent-url` at it.

@@ -89,6 +89,16 @@ class LlmJudgeTest {
     }
 
     @Test
+    void caseWithNothingToGradeIsAnErrorNotAPass() {
+        AtomicReference<Prompt> seen = new AtomicReference<>();
+        LlmJudge judge = new LlmJudge(ChatClient.create(fakeModel("{\"items\":[],\"summary\":\"ok\"}", seen)), "fake");
+        JudgeVerdict v = judge.judge(new JudgeRequest(Map.of("id", "EMPTY-1",
+                "checks", List.of(Map.of("type", "regex_absent", "pattern", "x"))), "reply", List.of()));
+        assertEquals("error", v.verdict());
+        assertEquals(null, seen.get(), "the model is not called");
+    }
+
+    @Test
     void stubJudgeNeverPasses() {
         JudgeVerdict v = new StubJudge().judge(new JudgeRequest(CASE, "anything", List.of()));
         assertEquals("not_judged", v.verdict());

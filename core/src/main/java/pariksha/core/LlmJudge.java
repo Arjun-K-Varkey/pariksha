@@ -44,6 +44,11 @@ public class LlmJudge implements Judge {
         Map<String, Object> c = request.evalCase();
         List<JudgeItems.Item> items = JudgeItems.from(c);
         String caseId = JudgeItems.caseId(c);
+        if (items.isEmpty()) {
+            // Nothing to grade: a pass here would be vacuous, so refuse instead of asking the model.
+            return new JudgeVerdict(caseId, "error", List.of(),
+                    "Case has no pass_criteria, fail_signals or llm_assert for the judge to grade.", judgeName);
+        }
         try {
             Grades grades = chat.prompt()
                     .system(SYSTEM)
