@@ -1,0 +1,5 @@
+# No chat model, so core starts without a key.
+spring:
+  ai:
+    model:
+      chat: none

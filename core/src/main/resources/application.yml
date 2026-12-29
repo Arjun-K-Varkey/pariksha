@@ -1,0 +1,15 @@
+server:
+  port: ${PORT:8090}
+
+pariksha:
+  judge:
+    # stub: grades nothing (no model key needed). llm: Spring AI with Anthropic (needs ANTHROPIC_API_KEY).
+    mode: ${PARIKSHA_JUDGE:stub}
+
+spring:
+  application:
+    name: pariksha-core
+  main:
+    banner-mode: off
+  profiles:
+    active: ${PARIKSHA_JUDGE:stub}

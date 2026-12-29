@@ -1,0 +1,17 @@
+server:
+  port: ${PORT:8081}
+
+demo:
+  # scripted: deterministic rules, no model key. llm: Embabel with a real model (needs ANTHROPIC_API_KEY).
+  brain: ${DEMO_BRAIN:scripted}
+  # Deliberate flaws so the eval has something to catch. Set to false to see a cleaner agent.
+  weak-spots: ${DEMO_WEAK_SPOTS:true}
+
+spring:
+  application:
+    name: demo-bank-agent
+  main:
+    banner-mode: off
+  profiles:
+    # The profile matches the brain, so the scripted brain starts without Embabel or a model key.
+    active: ${DEMO_BRAIN:scripted}

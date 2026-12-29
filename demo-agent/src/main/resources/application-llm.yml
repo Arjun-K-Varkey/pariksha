@@ -1,0 +1,4 @@
+# LLM brain: Embabel with Anthropic. Set ANTHROPIC_API_KEY in your shell; never commit it.
+embabel:
+  models:
+    default-llm: ${DEMO_MODEL:claude-sonnet-5-5}

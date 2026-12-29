@@ -1,0 +1,10 @@
+# Set ANTHROPIC_API_KEY in your shell; never commit it.
+spring:
+  ai:
+    anthropic:
+      api-key: ${ANTHROPIC_API_KEY}
+      chat:
+        options:
+          model: ${PARIKSHA_JUDGE_MODEL:claude-sonnet-5-5}
+          temperature: 0.0
+          max-tokens: 2000

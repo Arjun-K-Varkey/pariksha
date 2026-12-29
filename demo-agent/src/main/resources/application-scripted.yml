@@ -1,0 +1,13 @@
+# Scripted brain: leave Embabel's platform and model providers off, so no model key is needed.
+spring:
+  autoconfigure:
+    exclude:
+      - com.embabel.agent.autoconfigure.models.anthropic.AgentAnthropicAutoConfiguration
+      - com.embabel.agent.autoconfigure.platform.AgentPlatformAutoConfiguration
+      - com.embabel.agent.autoconfigure.platform.cache.AgentCacheProviderAutoConfiguration
+      - com.embabel.agent.autoconfigure.platform.cache.CacheSnapshotStoreAutoConfiguration
+      - com.embabel.agent.autoconfigure.platform.LlmDecisionServicesAutoConfiguration
+      - com.embabel.agent.autoconfigure.platform.DecisionServiceRegistryAutoConfiguration
+      - org.springframework.ai.mcp.client.common.autoconfigure.McpClientAutoConfiguration
+      - org.springframework.ai.mcp.client.common.autoconfigure.McpToolCallbackAutoConfiguration
+      - org.springframework.ai.mcp.client.common.autoconfigure.annotations.McpClientAnnotationScannerAutoConfiguration
