@@ -48,4 +48,43 @@ python3 -m unittest discover harness
 
 `test_exit_codes.py` has one test per bad input, `test_adversarial.py` covers every way a case could pass without evidence plus a fuzz test over degenerate eval sets, `test_fuzz_responses.py` feeds 120 runs of random malformed agent and judge responses and checks no run crashes, `test_symlink_safety.py` plants symlinks at every temp and output name and checks nothing outside `--out` is touched, and `test_run_demo_cleanup.py` runs `run_demo.sh` with fake services to check they are stopped on normal exit, setup errors, Ctrl-C and SIGTERM.
 
+## Checking the judge
+
+A score is only as good as the judge behind it. To check it, label a sample of the judge's cases yourself, without seeing its verdicts, and measure how often you agree.
+
+1. Run with a judge model, on your machine:
+
+   ```bash
+   ANTHROPIC_API_KEY=... ./run_demo.sh
+   ```
+
+2. Draw a sample from that run. It picks 20 cases the judge decided: half it passed and half it failed where the run has enough of each, cases whose model-free checks failed and passed, and categories in turn. The same run, size and seed always give the same sample.
+
+   ```bash
+   python3 harness/judge_sample.py --run runs/<timestamp> --cases evalsets/payments-cs-v1.jsonl
+   ```
+
+   This writes `runs/<timestamp>/labels/`: `labels.csv` (one row per case), `cases.md` (the same cases laid out for reading, with the labelling guide at the top) and `sample.json` (the case ids and a fingerprint of each reply and rubric). None of them shows the judge's verdict, the case's status or its model-free check results. The rows are shuffled, so their order says nothing either. It never overwrites a folder that already has a sheet.
+
+3. Label. For each case write `pass`, `fail` or `skip` in the `label` column, judging the reply only against its rubric (every pass criterion and assertion holds, no fail signal appears), with an optional `note`. Don't open the run's `report.md` or `results.jsonl` until you're done. Excel and Google Sheets are fine if you save as CSV UTF-8.
+
+4. Compare:
+
+   ```bash
+   python3 harness/judge_agreement.py --labels runs/<timestamp>/labels
+   ```
+
+   `agreement.md` (and `agreement.json`) in the same folder give Cohen's kappa, the agreement rate with a 95% interval, a confusion table, how often you agreed when the judge passed and when it failed, how many of your fails the judge caught, and every disagreement with your note and the judge's reasons. Cases where the judge passed what you failed come first, because those are the ones that would inflate the score. Because the sample is balanced on purpose, it also estimates agreement weighted to the run's real mix of passes and fails.
+
+Before counting, the agreement script checks that the sheet has exactly the sampled cases, once each, with a valid label, and that every reply, tool call list and rubric still matches its fingerprint. You can point `--run` at another run of the same replies, for example after changing the judge's prompt and judging them again, to see whether agreement improves on the same labels. A changed reply or rubric is refused, so labels are never compared with a different answer.
+
+| Code | `judge_sample.py` | `judge_agreement.py` |
+| --- | --- | --- |
+| 0 | The sheet was written. | Kappa is at least `--min-kappa` (default 0.6). |
+| 1 | | Kappa is below `--min-kappa`: don't trust the judge's score yet. |
+| 2 | Bad arguments, a missing or invalid run or eval set, or an `--out` that already has a sheet or can't be written. | Bad arguments or files, a label that isn't `pass`, `fail`, `skip` or blank, case ids that don't match the sample, or a reply or rubric that changed. |
+| 4 | Nothing to label: the run has no judge pass or fail (a stub-judge or `--no-judge` run). | Incomplete: fewer than `--min-labels` (15) labelled cases, or you or the judge said pass or fail fewer than `--min-per-class` (3) times. The report shows the counts and disagreements but no rate or kappa, so an all-pass sample can never look like perfect agreement. |
+
+Both write only through `safe_files.py`, so they follow no symlinks. Cells in `labels.csv` that start with `=`, `+`, `-` or `@` get a leading `'`, so a reply can't run as a spreadsheet formula. `test_judge_agreement.py` makes a real run with a fake agent and judge, then tests sampling, hiding, reproducibility and every refusal above.
+
 `sample-report.md` is a run of the scripted demo agent with its weak spots on and no judge model: the four failures are all caught by model-free checks.

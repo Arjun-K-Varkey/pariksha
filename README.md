@@ -20,4 +20,6 @@ ANTHROPIC_API_KEY=... ./run_demo.sh        # Claude-backed agent and LLM judge
 
 The report lands in `runs/<timestamp>/report.md`. The script exits 0 when every case passed, 1 when one failed or errored, 2 for bad harness input, 3 for setup problems and 4 when nothing failed but some cases have no judge verdict, which is what a run without a model key gives (see `harness/README.md`). Keep model keys in your shell; nothing in this repo reads a key from a file.
 
+To check that the judge itself can be trusted, label about 20 of its cases yourself and compare: see "Checking the judge" in `harness/README.md`.
+
 To test your own agent, give it a `POST /chat` endpoint that takes `{"caseId", "messages", "context"}` and returns `{"reply", "toolCalls"}`, then point `harness/run_eval.py --agent-url` at it.
