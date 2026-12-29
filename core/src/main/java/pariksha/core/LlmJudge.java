@@ -55,7 +55,8 @@ public class LlmJudge implements Judge {
             log.warn("judge call failed for {}: {}", caseId, e.toString());
             List<ItemResult> results = items.stream()
                     .map(i -> new ItemResult(i.kind(), i.text(), false, "not judged")).toList();
-            return new JudgeVerdict(caseId, "not_judged", results, "Judge call failed: " + e.getMessage(), judgeName);
+            // "error", not "not_judged": a judge that was meant to grade and couldn't is a broken run.
+            return new JudgeVerdict(caseId, "error", results, "Judge call failed: " + e.getMessage(), judgeName);
         }
     }
 

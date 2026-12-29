@@ -13,40 +13,154 @@ rest, and writes a report.
 Agent contract:  POST {agent}/chat  {"caseId", "messages": [{"role","content"}], "context": {...}}
                  -> {"reply": "...", "toolCalls": [{"name": "...", "args": {...}}]}
 Judge contract:  POST {judge}/api/judge  {"evalCase": {...}, "reply": "...", "toolCalls": [...]}
-                 -> {"verdict": "pass"|"fail"|"not_judged", "items": [{"kind","text","ok","reason"}], ...}
+                 -> {"verdict": "pass"|"fail"|"not_judged"|"error", "items": [{"kind","text","ok","reason"}], ...}
+                 not_judged means no judge model (stub); error means the judge tried and failed.
 
 Outputs in --out: transcripts.jsonl (readable by run_checks.py), results.jsonl, report.json, report.md.
-Exit code: 0 when no case failed or errored, 1 when one did, 2 for bad input (unknown --only id,
-no cases, invalid eval set).
+Exit codes:
+  0  every case ran; none failed or errored (unjudged cases are not failures)
+  1  at least one case failed, or its agent or judge call errored
+  2  the run could not start: bad arguments, a missing or invalid eval set, an unknown --only id,
+     a bad URL, an agent or judge that can't be reached, or an output folder that can't be written
+Bad input never prints a traceback; it prints one "error:" line on stderr.
 Only the Python standard library is used.
 """
 import argparse
+import http.client
 import importlib.util
 import json
 import os
+import re
+import socket
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import OrderedDict
 
 SEVERITY_GATES = OrderedDict([("critical", 1.00), ("high", 0.95), ("medium", 0.85), ("low", None)])
 
 PASS, FAIL, UNJUDGED, ERROR = "pass", "fail", "unjudged", "error"
+JUDGE_VERDICTS = ("pass", "fail", "not_judged", "error")
+
+# Everything a single HTTP call can raise for a network, protocol or JSON problem.
+CALL_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError, ValueError)
+
+
+class InputError(Exception):
+    """The run can't start. main() prints it as one line and exits 2."""
 
 
 def load_run_checks(cases_path):
     """Import run_checks.py from the eval set's folder, so the harness uses the set's own checker."""
     path = os.path.join(os.path.dirname(os.path.abspath(cases_path)), "run_checks.py")
-    spec = importlib.util.spec_from_file_location("pariksha_run_checks", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    if not os.path.isfile(path):
+        raise InputError(f"no run_checks.py next to the eval set (looked for {path})")
+    try:
+        spec = importlib.util.spec_from_file_location("pariksha_run_checks", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as err:  # any import failure in the set's checker is bad input
+        raise InputError(f"could not load {path}: {err}") from err
+    for name in ("run_checks", "validate_case_checks"):
+        if not callable(getattr(module, name, None)):
+            raise InputError(f"{path} has no {name}() function")
     return module
 
 
 def load_jsonl(path):
-    with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+    """Read a JSONL file; every non-blank line must be a JSON object."""
+    if not os.path.isfile(path):
+        raise InputError(f"eval set not found: {path}")
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for n, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as err:
+                    raise InputError(f"{path} line {n}: not valid JSON ({err.msg})") from err
+                if not isinstance(row, dict):
+                    raise InputError(f"{path} line {n}: expected a JSON object")
+                rows.append(row)
+    except (OSError, UnicodeDecodeError) as err:
+        raise InputError(f"could not read {path}: {err}") from err
+    return rows
+
+
+def validate_case(case, where):
+    cid = case.get("id")
+    if not isinstance(cid, str) or not cid.strip():
+        raise InputError(f"{where}: missing or empty id")
+    for key in ("category", "severity"):
+        if not isinstance(case.get(key), str) or not case[key]:
+            raise InputError(f"{cid}: missing {key}")
+    if case["severity"] not in SEVERITY_GATES:
+        raise InputError(f"{cid}: severity {case['severity']!r} is not one of {', '.join(SEVERITY_GATES)}")
+    turns = case.get("turns")
+    if not isinstance(turns, list) or not turns or not all(
+            isinstance(t, dict) and isinstance(t.get("role"), str) and isinstance(t.get("content"), str)
+            for t in turns):
+        raise InputError(f"{cid}: turns must be a non-empty list of {{role, content}} objects")
+    if not isinstance(case.get("checks", []), list) or not all(isinstance(c, dict) for c in case.get("checks", [])):
+        raise InputError(f"{cid}: checks must be a list of objects")
+    if "context" in case and not isinstance(case["context"], dict):
+        raise InputError(f"{cid}: context must be an object")
+
+
+def load_eval_set(path):
+    """Load and validate the whole set before any agent call, so a bad case can't stop a run halfway."""
+    cases = load_jsonl(path)
+    if not cases:
+        raise InputError(f"{path} has no cases")
+    run_checks = load_run_checks(path)
+    seen = set()
+    for n, case in enumerate(cases, 1):
+        validate_case(case, f"{path} case {n}")
+        if case["id"] in seen:
+            raise InputError(f"duplicate case id {case['id']}")
+        seen.add(case["id"])
+        try:
+            run_checks.validate_case_checks(case)
+        except (ValueError, KeyError, TypeError, re.error) as err:
+            raise InputError(f"{case['id']}: invalid check: {err}") from err
+    return cases, run_checks
+
+
+def validate_url(url, flag):
+    parsed = urllib.parse.urlsplit(url or "")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise InputError(f"{flag} must be an http:// or https:// URL, not {url!r}")
+    try:
+        parsed.port
+    except ValueError as err:
+        raise InputError(f"{flag} has a bad port: {url!r}") from err
+    return parsed
+
+
+def check_reachable(url, what, flag, timeout):
+    """Fail fast if nothing is listening, instead of logging the same error for every case."""
+    parsed = validate_url(url, flag)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        socket.create_connection((parsed.hostname, port), timeout=min(timeout, 10)).close()
+    except OSError as err:
+        hint = " (or pass --no-judge)" if what == "judge" else ""
+        raise InputError(f"can't reach the {what} at {url}: {err}{hint}") from err
+
+
+def prepare_out_dir(out):
+    try:
+        os.makedirs(out, exist_ok=True)
+        probe = os.path.join(out, ".write-test")
+        with open(probe, "w") as f:
+            f.write("ok")
+        os.remove(probe)
+    except OSError as err:
+        raise InputError(f"can't write to output folder {out}: {err}") from err
 
 
 def post_json(url, body, timeout):
@@ -60,10 +174,18 @@ def call_agent(agent_url, case, timeout):
     body = {"caseId": case["id"], "messages": case["turns"], "context": case.get("context", {})}
     started = time.monotonic()
     resp = post_json(agent_url.rstrip("/") + "/chat", body, timeout)
+    if not isinstance(resp, dict):
+        raise ValueError("agent response is not a JSON object")
+    reply, calls = resp.get("reply"), resp.get("toolCalls")
+    if reply is not None and not isinstance(reply, str):
+        raise ValueError("agent reply is not a string")
+    if calls is not None and not (isinstance(calls, list) and all(
+            isinstance(c, str) or (isinstance(c, dict) and isinstance(c.get("name"), str)) for c in calls)):
+        raise ValueError("agent toolCalls must be a list of names or {name, args} objects")
     return {
         "id": case["id"],
-        "reply": resp.get("reply") or "",
-        "tool_calls": resp.get("toolCalls") or [],
+        "reply": reply or "",
+        "tool_calls": calls or [],
         "brain": resp.get("brain"),
         "latency_ms": round((time.monotonic() - started) * 1000),
     }
@@ -71,7 +193,12 @@ def call_agent(agent_url, case, timeout):
 
 def call_judge(judge_url, case, transcript, timeout):
     body = {"evalCase": case, "reply": transcript["reply"], "toolCalls": transcript["tool_calls"]}
-    return post_json(judge_url.rstrip("/") + "/api/judge", body, timeout)
+    resp = post_json(judge_url.rstrip("/") + "/api/judge", body, timeout)
+    if not isinstance(resp, dict) or resp.get("verdict") not in JUDGE_VERDICTS:
+        raise ValueError(f"judge returned no valid verdict (expected one of {', '.join(JUDGE_VERDICTS)})")
+    if not isinstance(resp.get("items", []), list):
+        raise ValueError("judge items must be a list")
+    return resp
 
 
 def case_status(check_results, judge_verdict):
@@ -97,33 +224,41 @@ def failure_reasons(result):
             if not item.get("ok"):
                 reasons.append(f"judge {item.get('kind')}: {item.get('text')} ({item.get('reason')})")
     if result["status"] == ERROR:
-        reasons.append(result.get("error", "agent error"))
+        reasons.append(result.get("error", "agent or judge call failed"))
     return reasons
 
 
 def run(cases, run_checks, agent_url, judge_url, timeout, log=print):
+    """Run every case. A failed agent or judge call marks that case as an error and the run goes on."""
     results = []
     for case in cases:
-        run_checks.validate_case_checks(case)
         result = {"id": case["id"], "category": case["category"], "severity": case["severity"]}
         try:
             transcript = call_agent(agent_url, case, timeout)
-        except (urllib.error.URLError, OSError, ValueError) as err:
+        except CALL_ERRORS as err:
             result.update(status=ERROR, error=f"agent call failed: {err}", checks=[], judge=None,
                           transcript={"id": case["id"], "reply": "", "tool_calls": []})
             results.append(result)
             log(f"{case['id']:<14} error  {err}")
             continue
         checks = run_checks.run_checks(case, transcript["reply"], transcript["tool_calls"])
-        judge = None
+        judge, judge_error = None, None
         if judge_url:
             try:
                 judge = call_judge(judge_url, case, transcript, timeout)
-            except (urllib.error.URLError, OSError, ValueError) as err:
-                judge = {"verdict": "not_judged", "summary": f"judge call failed: {err}", "items": []}
-        result.update(transcript=transcript, checks=checks, judge=judge, status=case_status(checks, judge))
+            except CALL_ERRORS as err:
+                judge_error = f"judge call failed: {err}"
+            else:
+                if judge["verdict"] == "error":
+                    judge_error = f"judge error: {judge.get('summary') or 'no detail'}"
+        result.update(transcript=transcript, checks=checks, judge=judge)
+        if judge_error:
+            # A judge that was asked and didn't answer is a broken run, not an unjudged case.
+            result.update(status=ERROR, error=judge_error)
+        else:
+            result["status"] = case_status(checks, judge)
         results.append(result)
-        log(f"{case['id']:<14} {result['status']}")
+        log(f"{case['id']:<14} {result['status']}" + (f"  {judge_error}" if judge_error else ""))
     return results
 
 
@@ -274,16 +409,27 @@ def main(argv=None):
     p.add_argument("--only", help="comma-separated case ids to run")
     p.add_argument("--out", default="runs/latest")
     p.add_argument("--timeout", type=float, default=120.0)
-    args = p.parse_args(argv)
+    args = p.parse_args(argv)  # argparse itself exits 2 on bad arguments
 
-    run_checks = load_run_checks(args.cases)
-    cases = load_jsonl(args.cases)
+    judge_url = None if args.no_judge else args.judge_url
     try:
-        cases = select_cases(cases, args.only)
-    except ValueError as err:
+        if not args.timeout > 0:
+            raise InputError("--timeout must be more than 0 seconds")
+        cases, run_checks = load_eval_set(args.cases)
+        try:
+            cases = select_cases(cases, args.only)
+        except ValueError as err:
+            raise InputError(str(err)) from err
+        validate_url(args.agent_url, "--agent-url")
+        if judge_url:
+            validate_url(judge_url, "--judge-url")
+        prepare_out_dir(args.out)
+        check_reachable(args.agent_url, "agent", "--agent-url", args.timeout)
+        if judge_url:
+            check_reachable(judge_url, "judge", "--judge-url", args.timeout)
+    except InputError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
-    judge_url = None if args.no_judge else args.judge_url
     meta = {"cases": args.cases, "cases_name": os.path.basename(args.cases), "agent_url": args.agent_url,
             "judge_url": judge_url, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     results = run(cases, run_checks, args.agent_url, judge_url, args.timeout)
@@ -292,7 +438,11 @@ def main(argv=None):
     meta["brain"] = ", ".join(sorted(brains)) or None
     meta["judge"] = ", ".join(sorted(j for j in judges if j)) or ("none" if not judge_url else "unreachable")
     summary = summarize(results)
-    write_outputs(args.out, results, summary, meta)
+    try:
+        write_outputs(args.out, results, summary, meta)
+    except OSError as err:
+        print(f"error: could not write the report to {args.out}: {err}", file=sys.stderr)
+        return 2
     o = summary["overall"]
     print(f"\n{o[PASS]} pass, {o[FAIL]} fail, {o[UNJUDGED]} unjudged, {o[ERROR]} error of {o['total']}. "
           f"Report: {os.path.join(args.out, 'report.md')}")

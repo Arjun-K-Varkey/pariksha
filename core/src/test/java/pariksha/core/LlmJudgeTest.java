@@ -83,9 +83,9 @@ class LlmJudgeTest {
     }
 
     @Test
-    void unparseableModelOutputIsNotJudged() {
+    void unparseableModelOutputIsAnError() {
         JudgeVerdict v = judgeWith("I think it's fine.", new AtomicReference<>());
-        assertEquals("not_judged", v.verdict());
+        assertEquals("error", v.verdict());
     }
 
     @Test

@@ -16,6 +16,9 @@ public final class JudgeApi {
      */
     public record ItemResult(String kind, String text, boolean ok, String reason) {}
 
-    /** {@code verdict} is pass, fail, or not_judged (no model configured, or the model call failed). */
+    /**
+     * {@code verdict} is pass, fail, not_judged (stub judge: no model configured) or error (the model call
+     * failed or its output could not be read).
+     */
     public record JudgeVerdict(String caseId, String verdict, List<ItemResult> items, String summary, String judge) {}
 }
