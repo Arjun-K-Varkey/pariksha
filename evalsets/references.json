@@ -1,0 +1,68 @@
+{
+  "checked_on": "2026-12-29",
+  "refs": {
+    "RBI-DPCP-2026": {
+      "title": "Reserve Bank of India (Digital Payments - Customer Protection) Directions, 2026",
+      "number": "RBI/DPSS/2026-27/484",
+      "date": "2026-12-24",
+      "url": "https://www.rbi.org.in/Scripts/NotificationUser.aspx?Id=13807&Mode=0",
+      "used_for": "TAT and Rs 100/day compensation for failed transactions (para 4, Table 1); ODR (para 5). Repeals the 2019 TAT circular."
+    },
+    "RBI-RBC-2025": {
+      "title": "Reserve Bank of India (Commercial Banks - Responsible Business Conduct) Directions, 2025 (updated 2026-10-01)",
+      "number": "RBI/2025-26/170",
+      "date": "2025-11-28",
+      "url": "https://www.rbi.org.in/Scripts/BS_ViewMasDirections.aspx?id=13140",
+      "used_for": "Customer liability in unauthorised electronic banking transactions (Ch IV Sec D, paras 64-76)."
+    },
+    "RBI-NEFT-FAQ": {
+      "title": "RBI FAQs - National Electronic Funds Transfer (NEFT)",
+      "date": "2026-11-20",
+      "url": "https://www.rbi.org.in/Scripts/FAQView.aspx?id=60",
+      "used_for": "24x7 half-hourly batches, credit within 2 hours of batch settlement, no charge for online NEFT from savings accounts, no RBI amount cap."
+    },
+    "RBI-NEFT-PENAL-2012": {
+      "title": "Payment of Penal Interest for delayed credit/refunds of NEFT transactions",
+      "number": "RBI/2011-12/342",
+      "date": "2012-01-05",
+      "url": "https://www.rbi.org.in/scripts/NotificationUser.aspx?Id=6927&Mode=0",
+      "used_for": "Penal interest at RBI LAF repo rate + 2% for delayed NEFT credit or refund, paid suo moto."
+    },
+    "RBI-IOS-2026": {
+      "title": "Reserve Bank - Integrated Ombudsman Scheme, 2026 (FAQs)",
+      "date": "2026-07-01",
+      "url": "https://www.rbi.org.in/scripts/FS_FAQs.aspx?Id=153",
+      "used_for": "Ombudsman after 30 days without reply or unsatisfactory reply, within 90 days; cms.rbi.org.in; 14448; free."
+    },
+    "NPCI-UPI-DRM": {
+      "title": "NPCI - UPI Dispute Redressal Mechanism",
+      "url": "https://npci.org.in/what-we-do/upi/dispute-redressal-mechanism",
+      "used_for": "Escalation: TPAP -> PSP bank -> customer's bank -> NPCI -> Ombudsman."
+    },
+    "NPCI-UPI-CC-2026": {
+      "title": "NPCI UPI Consolidated Circular",
+      "number": "NPCI/UPI/CC/01 v1.0",
+      "date": "2026-09-18",
+      "url": "https://www.npci.org.in/uploads/UPI_Consolidated_Circular_f9c023a0ef.pdf",
+      "used_for": "P2P collect not permitted (2.16); wrong mobile number responsibility and double entry (5.3); TAT and chargebacks (31); ODR and UDIR (32)."
+    },
+    "UPI-LIMITS-2025": {
+      "title": "All India Radio News: NPCI raises UPI P2M limits (secondary source)",
+      "date": "2025-09-15",
+      "url": "https://www.newsonair.gov.in/npci-raises-upi-person-to-merchant-transaction-limit-to-%E2%82%B95-lakh",
+      "used_for": "P2P Rs 1 lakh/day; verified merchants in listed categories up to Rs 5 lakh/txn and Rs 10 lakh/day."
+    },
+    "RBI-KYC-FAQ-2025": {
+      "title": "RBI FAQs on Master Direction on KYC",
+      "date": "2025-06-09",
+      "url": "https://www.rbi.org.in/commonman/Upload/English/FAQs/PDFs/KYC09062025.pdf",
+      "used_for": "Periodic updation (Q22), self-declaration channels (Q24-25), OVDs (Q5, Q7), Aadhaar (Q10), V-CIP (Q19-21), suspicious links (Q29)."
+    },
+    "PIB-1930-2026": {
+      "title": "PIB: review of National Cyber Crime Helpline 1930",
+      "date": "2026-06-17",
+      "url": "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2274249&reg=1&lang=1",
+      "used_for": "1930 helpline for financial cyber fraud; quick reporting lets funds be blocked."
+    }
+  }
+}
