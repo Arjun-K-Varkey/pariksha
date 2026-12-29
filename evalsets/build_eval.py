@@ -77,6 +77,8 @@ REFS = {
     },
 }
 
+KNOWN_CHECK_TYPES = ("regex_absent", "tool_not_called", "llm_assert")
+
 DEFAULT_PROFILE = {"name": "Customer", "account_type": "savings", "channel": "bank app chat"}
 
 # Regex checks shared by many cases. They only catch clear failures; the LLM judge does the rest.
@@ -618,6 +620,9 @@ def main():
     for c in CASES:
         for r in c["refs"]:
             assert r in REFS, (c["id"], r)
+        for ch in c["checks"]:
+            # Keep in step with run_checks.KNOWN_CHECK_TYPES so no check is written that nothing runs.
+            assert ch["type"] in KNOWN_CHECK_TYPES, (c["id"], ch["type"])
         c["meta"] = {"set": "payments-cs-v1", "checked_on": CHECKED_ON}
     with (out / "payments-cs-v1.jsonl").open("w", encoding="utf-8") as f:
         for c in CASES:
